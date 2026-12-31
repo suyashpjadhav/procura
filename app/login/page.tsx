@@ -26,7 +26,13 @@ export default function LoginPage() {
           password,
         });
         if (result.error) {
-          setError(result.error.message ?? "Could not sign in. Check your email and password.");
+          if (result.error.status === 401) {
+            setError("Check your email and password.");
+          } else if (result.error.status === 429) {
+            setError("Too many attempts. Try again in 15 minutes.");
+          } else {
+            setError("Something went wrong on our side. Try again in a moment.");
+          }
           return;
         }
       } else {
@@ -36,7 +42,11 @@ export default function LoginPage() {
           password,
         });
         if (result.error) {
-          setError(result.error.message ?? "Could not create your account.");
+          if (result.error.status === 429) {
+            setError("Too many attempts. Try again in 15 minutes.");
+          } else {
+            setError(result.error.message ?? "Could not create your account.");
+          }
           return;
         }
       }
@@ -44,7 +54,7 @@ export default function LoginPage() {
       router.push("/app");
       router.refresh();
     } catch {
-      setError("Something went wrong. Please try again.");
+      setError("Something went wrong on our side. Try again in a moment.");
     } finally {
       setSubmitting(false);
     }
