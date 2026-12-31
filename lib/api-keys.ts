@@ -1,27 +1,121 @@
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { and, eq, isNull } from "drizzle-orm";
+import { db } from "@/db";
+import { apiKeys } from "@/db/schema";
+
+export function hashApiKey(key: string): string {
+  return createHash("sha256").update(key).digest("hex");
+}
 
 /**
- * Verifies an incoming API key against the SHA-256 hash in DEMO_API_KEY_HASH
- * using a constant-time comparison.
+ * Verifies an incoming Bearer API key against the api_keys table
+ * using SHA-256 and constant-time comparison. Revoked keys are rejected.
  */
 export async function findWorkspaceByKey(
   key: string,
 ): Promise<{ workspaceId: string } | null> {
-  const expectedHash = process.env.DEMO_API_KEY_HASH?.trim();
-  if (!expectedHash || !/^[0-9a-f]{64}$/i.test(expectedHash) || !key) {
+  const trimmed = key.trim();
+  if (!trimmed) {
     return null;
   }
 
-  const incomingDigest = createHash("sha256").update(key).digest();
-  const expectedDigest = Buffer.from(expectedHash, "hex");
+  const incomingHash = hashApiKey(trimmed);
+  const rows = await db
+    .select({
+      workspaceId: apiKeys.workspaceId,
+      keyHash: apiKeys.keyHash,
+    })
+    .from(apiKeys)
+    .where(and(eq(apiKeys.keyHash, incomingHash), isNull(apiKeys.revokedAt)))
+    .limit(1);
 
-  if (incomingDigest.length !== expectedDigest.length) {
+  const row = rows[0];
+  if (!row) {
     return null;
   }
 
-  if (!timingSafeEqual(incomingDigest, expectedDigest)) {
+  const incomingDigest = Buffer.from(incomingHash, "hex");
+  const storedDigest = Buffer.from(row.keyHash, "hex");
+  if (
+    incomingDigest.length !== storedDigest.length ||
+    !timingSafeEqual(incomingDigest, storedDigest)
+  ) {
     return null;
   }
 
-  return { workspaceId: "demo" };
+  return { workspaceId: row.workspaceId };
+}
+
+/**
+ * Creates a new API key for a workspace. Returns the raw key once.
+ */
+export async function createApiKey(
+  workspaceId: string,
+  name: string,
+): Promise<{
+  id: string;
+  name: string;
+  key: string;
+  lastFour: string;
+  createdAt: Date;
+}> {
+  if (!workspaceId.trim()) {
+    throw new Error("workspaceId is required.");
+  }
+  const trimmedName = name.trim();
+  if (!trimmedName || trimmedName.length > 100) {
+    throw new Error("API key name must be between 1 and 100 characters.");
+  }
+
+  const id = randomUUID();
+  const key = `prc_${randomBytes(24).toString("base64url")}`;
+  const keyHash = hashApiKey(key);
+  const lastFour = key.slice(-4);
+
+  const [inserted] = await db
+    .insert(apiKeys)
+    .values({
+      id,
+      workspaceId,
+      name: trimmedName,
+      keyHash,
+      lastFour,
+    })
+    .returning({
+      id: apiKeys.id,
+      name: apiKeys.name,
+      lastFour: apiKeys.lastFour,
+      createdAt: apiKeys.createdAt,
+    });
+
+  return {
+    ...inserted,
+    key,
+  };
+}
+
+/**
+ * Revokes an active API key belonging to the given workspace.
+ */
+export async function revokeApiKey(
+  workspaceId: string,
+  keyId: string,
+): Promise<boolean> {
+  if (!workspaceId.trim() || !keyId.trim()) {
+    return false;
+  }
+
+  const updated = await db
+    .update(apiKeys)
+    .set({ revokedAt: new Date() })
+    .where(
+      and(
+        eq(apiKeys.id, keyId),
+        eq(apiKeys.workspaceId, workspaceId),
+        isNull(apiKeys.revokedAt),
+      ),
+    )
+    .returning({ id: apiKeys.id });
+
+  return updated.length > 0;
 }

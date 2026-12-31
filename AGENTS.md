@@ -117,7 +117,7 @@ The workspace always comes from the API key, never from tool input. Every query 
 - `request_items`: id, request_id, position, name, specification, quantity, unit
 - `invited_vendors`: id, request_id, name, token (unique, at least 24 random bytes, base64url), first_opened_at
 - `quotes`: id, request_id, invited_vendor_id (unique), delivery_days, valid_until, note, submitted_at, updated_at
-- `quote_lines`: id, quote_id, item_id, unit_price_minor (integer, nullable), tax_percent
+- `quote_lines`: id, quote_id, item_id, unit_price_minor (integer, nullable), tax_basis_points (integer, 18% = 1800)
 - `activity`: id, request_id, message, created_at
 
 Store money as integers in minor units (paise). Never use floats for money.
