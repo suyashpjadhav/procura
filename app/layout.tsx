@@ -11,9 +11,6 @@ const ibmPlexSans = IBM_Plex_Sans({
 export const metadata: Metadata = {
   title: "Procura",
   description: "Procurement, without the complexity.",
-  icons: {
-    icon: "/logo.svg",
-  },
 };
 
 export default function RootLayout({

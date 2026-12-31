@@ -42,7 +42,11 @@ export function isDeadlinePassed(
   return now.getTime() > endOfDayIst.getTime();
 }
 
+export const SUPPORTED_CURRENCIES = ["INR", "USD", "SGD", "AED"] as const;
+export type SupportedCurrency = (typeof SUPPORTED_CURRENCIES)[number];
+
 export const requestItemInputSchema = z.object({
+  id: z.string().trim().min(1).max(100).optional(),
   name: z.string().trim().min(1, "Item name is required.").max(200),
   specification: z.string().trim().max(1000).default(""),
   quantity: z
@@ -54,6 +58,7 @@ export const requestItemInputSchema = z.object({
 });
 
 export const vendorInputSchema = z.object({
+  id: z.string().trim().min(1).max(100).optional(),
   name: z.string().trim().min(1, "Vendor name is required.").max(200),
 });
 
@@ -67,7 +72,7 @@ export const createQuoteRequestSchema = z.object({
     .max(300),
   neededBy: isoDateSchema,
   deadline: isoDateSchema,
-  currency: z.string().trim().min(3).max(10).default("INR"),
+  currency: z.enum(SUPPORTED_CURRENCIES).default("INR"),
   items: z
     .array(requestItemInputSchema)
     .min(1, "At least one item is required.")
@@ -77,14 +82,24 @@ export const createQuoteRequestSchema = z.object({
 
 export const updateQuoteRequestSchema = z.object({
   id: z.string().trim().min(1, "Quote request ID is required.").max(100),
-  title: z.string().trim().min(1).max(200).optional(),
-  summary: z.string().trim().min(1).max(2000).optional(),
-  deliveryLocation: z.string().trim().min(1).max(300).optional(),
+  title: z.string().trim().min(1, "Title is required.").max(200).optional(),
+  summary: z.string().trim().min(1, "Summary is required.").max(2000).optional(),
+  deliveryLocation: z
+    .string()
+    .trim()
+    .min(1, "Delivery location is required.")
+    .max(300)
+    .optional(),
   neededBy: isoDateSchema.optional(),
   deadline: isoDateSchema.optional(),
-  currency: z.string().trim().min(3).max(10).optional(),
-  items: z.array(requestItemInputSchema).min(1).max(100).optional(),
+  currency: z.enum(SUPPORTED_CURRENCIES).optional(),
+  items: z
+    .array(requestItemInputSchema)
+    .min(1, "At least one item is required.")
+    .max(100)
+    .optional(),
   vendors: z.array(vendorInputSchema).max(50).optional(),
+  expectedUpdatedAt: z.string().trim().min(1).max(100).optional(),
 });
 
 export const listQuoteRequestsSchema = z.object({
@@ -205,6 +220,194 @@ export async function createQuoteRequest(
   };
 }
 
+type DbTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+async function applyDraftUpdateTx(
+  tx: DbTransaction,
+  validWorkspaceId: string,
+  input: z.infer<typeof updateQuoteRequestSchema>,
+) {
+  const editUrl = getRequestEditUrl(input.id);
+
+  const existingRows = await tx
+    .select()
+    .from(quoteRequests)
+    .where(
+      and(
+        eq(quoteRequests.id, input.id),
+        eq(quoteRequests.workspaceId, validWorkspaceId),
+      ),
+    )
+    .for("update")
+    .limit(1);
+
+  const existing = existingRows[0];
+  if (!existing) {
+    throw new QuoteRequestError(
+      "Quote request not found in this workspace.",
+      "NOT_FOUND",
+    );
+  }
+
+  if (existing.status !== "draft") {
+    throw new QuoteRequestError(
+      `This quote request is already ${existing.status} and cannot be edited here. View it at ${editUrl}`,
+      "CONFLICT",
+    );
+  }
+
+  if (input.expectedUpdatedAt !== undefined) {
+    const expectedMs = new Date(input.expectedUpdatedAt).getTime();
+    if (
+      Number.isNaN(expectedMs) ||
+      existing.updatedAt.getTime() !== expectedMs
+    ) {
+      throw new QuoteRequestError(
+        "This draft was updated elsewhere while you were editing. Load the latest version or confirm to overwrite.",
+        "CONFLICT",
+      );
+    }
+  }
+
+  const now = new Date();
+  const nextDeadline = input.deadline ?? existing.deadline;
+
+  await tx
+    .update(quoteRequests)
+    .set({
+      title: input.title ?? existing.title,
+      summary: input.summary ?? existing.summary,
+      deliveryLocation: input.deliveryLocation ?? existing.deliveryLocation,
+      neededBy: input.neededBy ?? existing.neededBy,
+      deadline: nextDeadline,
+      currency: input.currency ?? existing.currency,
+      updatedAt: now,
+    })
+    .where(
+      and(
+        eq(quoteRequests.id, input.id),
+        eq(quoteRequests.workspaceId, validWorkspaceId),
+      ),
+    );
+
+  if (input.items !== undefined) {
+    const existingItems = await tx
+      .select({ id: requestItems.id })
+      .from(requestItems)
+      .where(eq(requestItems.requestId, input.id));
+    const existingItemIds = new Set(existingItems.map((item) => item.id));
+    const keptItemIds = new Set<string>();
+
+    for (let idx = 0; idx < input.items.length; idx += 1) {
+      const item = input.items[idx];
+      const position = idx + 1;
+      if (item.id && existingItemIds.has(item.id)) {
+        keptItemIds.add(item.id);
+        await tx
+          .update(requestItems)
+          .set({
+            position,
+            name: item.name,
+            specification: item.specification,
+            quantity: item.quantity,
+            unit: item.unit,
+          })
+          .where(
+            and(
+              eq(requestItems.id, item.id),
+              eq(requestItems.requestId, input.id),
+            ),
+          );
+      } else {
+        await tx.insert(requestItems).values({
+          id: randomUUID(),
+          requestId: input.id,
+          position,
+          name: item.name,
+          specification: item.specification,
+          quantity: item.quantity,
+          unit: item.unit,
+        });
+      }
+    }
+
+    const removedItemIds = existingItems
+      .map((item) => item.id)
+      .filter((id) => !keptItemIds.has(id));
+    if (removedItemIds.length > 0) {
+      await tx
+        .delete(requestItems)
+        .where(
+          and(
+            eq(requestItems.requestId, input.id),
+            inArray(requestItems.id, removedItemIds),
+          ),
+        );
+    }
+  }
+
+  if (input.vendors !== undefined) {
+    const existingVendors = await tx
+      .select({ id: invitedVendors.id, name: invitedVendors.name })
+      .from(invitedVendors)
+      .where(eq(invitedVendors.requestId, input.id));
+    const existingVendorById = new Map(existingVendors.map((v) => [v.id, v]));
+    const keptVendorIds = new Set<string>();
+
+    for (const vendor of input.vendors) {
+      if (vendor.id && existingVendorById.has(vendor.id)) {
+        keptVendorIds.add(vendor.id);
+        const existingVendor = existingVendorById.get(vendor.id)!;
+        if (existingVendor.name !== vendor.name) {
+          await tx
+            .update(invitedVendors)
+            .set({ name: vendor.name })
+            .where(
+              and(
+                eq(invitedVendors.id, vendor.id),
+                eq(invitedVendors.requestId, input.id),
+              ),
+            );
+        }
+      } else {
+        await tx.insert(invitedVendors).values({
+          id: randomUUID(),
+          requestId: input.id,
+          name: vendor.name,
+          token: randomBytes(24).toString("base64url"),
+        });
+      }
+    }
+
+    const removedVendorIds = existingVendors
+      .map((v) => v.id)
+      .filter((id) => !keptVendorIds.has(id));
+    if (removedVendorIds.length > 0) {
+      await tx
+        .delete(invitedVendors)
+        .where(
+          and(
+            eq(invitedVendors.requestId, input.id),
+            inArray(invitedVendors.id, removedVendorIds),
+          ),
+        );
+    }
+  }
+
+  await tx.insert(activity).values({
+    id: randomUUID(),
+    requestId: input.id,
+    message: "Draft updated.",
+  });
+
+  return {
+    id: input.id,
+    deadline: nextDeadline,
+    updatedAt: now.toISOString(),
+    editUrl,
+  };
+}
+
 export async function updateQuoteRequest(
   workspaceId: string,
   rawInput: UpdateQuoteRequestInput,
@@ -218,18 +421,258 @@ export async function updateQuoteRequest(
     );
   }
   const input = parsed.data;
-  const editUrl = getRequestEditUrl(input.id);
+
+  const updated = await db.transaction(async (tx) =>
+    applyDraftUpdateTx(tx, validWorkspaceId, input),
+  );
+
+  return {
+    id: updated.id,
+    status: "draft" as const,
+    updatedAt: updated.updatedAt,
+    editUrl: updated.editUrl,
+  };
+}
+
+export async function getQuoteRequestDetail(
+  workspaceId: string,
+  requestId: string,
+) {
+  const validWorkspaceId = requireWorkspaceId(workspaceId);
+  if (!requestId || !requestId.trim()) {
+    throw new QuoteRequestError("Quote request ID is required.", "VALIDATION");
+  }
+
+  const requestRows = await db
+    .select()
+    .from(quoteRequests)
+    .where(
+      and(
+        eq(quoteRequests.id, requestId.trim()),
+        eq(quoteRequests.workspaceId, validWorkspaceId),
+      ),
+    )
+    .limit(1);
+
+  const request = requestRows[0];
+  if (!request) {
+    throw new QuoteRequestError(
+      "Quote request not found in this workspace.",
+      "NOT_FOUND",
+    );
+  }
+
+  const [items, vendors, quoteRows, activityRows] = await Promise.all([
+    db
+      .select()
+      .from(requestItems)
+      .where(eq(requestItems.requestId, request.id))
+      .orderBy(asc(requestItems.position)),
+    db
+      .select()
+      .from(invitedVendors)
+      .where(eq(invitedVendors.requestId, request.id))
+      .orderBy(asc(invitedVendors.name)),
+    db
+      .select({
+        invitedVendorId: quotes.invitedVendorId,
+        submittedAt: quotes.submittedAt,
+      })
+      .from(quotes)
+      .where(eq(quotes.requestId, request.id)),
+    db
+      .select()
+      .from(activity)
+      .where(eq(activity.requestId, request.id))
+      .orderBy(desc(activity.createdAt)),
+  ]);
+
+  const quoteByVendorId = new Map(
+    quoteRows.map((q) => [q.invitedVendorId, q]),
+  );
+
+  return {
+    id: request.id,
+    title: request.title,
+    summary: request.summary,
+    deliveryLocation: request.deliveryLocation,
+    neededBy: request.neededBy,
+    deadline: request.deadline,
+    currency: request.currency,
+    status: request.status as "draft" | "published" | "awarded",
+    source: request.source as "claude" | "manual",
+    updatedAt: request.updatedAt.toISOString(),
+    editUrl: getRequestEditUrl(request.id),
+    items: items.map((item) => ({
+      id: item.id,
+      position: item.position,
+      name: item.name,
+      specification: item.specification,
+      quantity: item.quantity,
+      unit: item.unit,
+    })),
+    vendors: vendors.map((vendor) => {
+      const q = quoteByVendorId.get(vendor.id);
+      return {
+        id: vendor.id,
+        name: vendor.name,
+        token: vendor.token,
+        firstOpenedAt: vendor.firstOpenedAt
+          ? vendor.firstOpenedAt.toISOString()
+          : null,
+        repliedAt: q?.submittedAt ? q.submittedAt.toISOString() : null,
+      };
+    }),
+    activity: activityRows.map((entry) => ({
+      id: entry.id,
+      message: entry.message,
+      createdAt: entry.createdAt.toISOString(),
+    })),
+  };
+}
+
+export async function publishQuoteRequest(
+  workspaceId: string,
+  requestId: string,
+  draftInput?: Omit<UpdateQuoteRequestInput, "id">,
+  now: Date = new Date(),
+) {
+  const validWorkspaceId = requireWorkspaceId(workspaceId);
+  const trimmedId = requestId.trim();
+  if (!trimmedId) {
+    throw new QuoteRequestError("Quote request ID is required.", "VALIDATION");
+  }
+
+  let parsedDraft: z.infer<typeof updateQuoteRequestSchema> | null = null;
+  if (draftInput !== undefined) {
+    const parsed = updateQuoteRequestSchema.safeParse({
+      id: trimmedId,
+      ...draftInput,
+    });
+    if (!parsed.success) {
+      throw new QuoteRequestError(
+        parsed.error.issues.map((i) => i.message).join(" "),
+        "VALIDATION",
+      );
+    }
+    parsedDraft = parsed.data;
+  }
+
+  return db.transaction(async (tx) => {
+    let deadline: string;
+
+    if (parsedDraft) {
+      const updated = await applyDraftUpdateTx(tx, validWorkspaceId, parsedDraft);
+      deadline = updated.deadline;
+    } else {
+      const existingRows = await tx
+        .select()
+        .from(quoteRequests)
+        .where(
+          and(
+            eq(quoteRequests.id, trimmedId),
+            eq(quoteRequests.workspaceId, validWorkspaceId),
+          ),
+        )
+        .for("update")
+        .limit(1);
+
+      const existing = existingRows[0];
+      if (!existing) {
+        throw new QuoteRequestError(
+          "Quote request not found in this workspace.",
+          "NOT_FOUND",
+        );
+      }
+      if (existing.status !== "draft") {
+        throw new QuoteRequestError(
+          `This quote request is already ${existing.status}.`,
+          "CONFLICT",
+        );
+      }
+      deadline = existing.deadline;
+    }
+
+    const [items, vendors] = await Promise.all([
+      tx
+        .select({ id: requestItems.id })
+        .from(requestItems)
+        .where(eq(requestItems.requestId, trimmedId)),
+      tx
+        .select({ id: invitedVendors.id })
+        .from(invitedVendors)
+        .where(eq(invitedVendors.requestId, trimmedId)),
+    ]);
+
+    const missing: string[] = [];
+    if (items.length === 0) {
+      missing.push("Add at least one item before you publish.");
+    }
+    if (vendors.length === 0) {
+      missing.push("Add at least one vendor before you publish.");
+    }
+    if (isDeadlinePassed(deadline, now)) {
+      missing.push(
+        "Choose a quote deadline that has not passed in Asia/Kolkata.",
+      );
+    }
+
+    if (missing.length > 0) {
+      throw new QuoteRequestError(missing.join(" "), "VALIDATION");
+    }
+
+    const publishedAt = new Date();
+    await tx
+      .update(quoteRequests)
+      .set({
+        status: "published",
+        updatedAt: publishedAt,
+      })
+      .where(
+        and(
+          eq(quoteRequests.id, trimmedId),
+          eq(quoteRequests.workspaceId, validWorkspaceId),
+        ),
+      );
+
+    await tx.insert(activity).values({
+      id: randomUUID(),
+      requestId: trimmedId,
+      message: "Quote request published.",
+    });
+
+    return {
+      id: trimmedId,
+      status: "published" as const,
+      updatedAt: publishedAt.toISOString(),
+    };
+  });
+}
+
+export async function deleteQuoteRequest(
+  workspaceId: string,
+  requestId: string,
+) {
+  const validWorkspaceId = requireWorkspaceId(workspaceId);
+  const trimmedId = requestId.trim();
+  if (!trimmedId) {
+    throw new QuoteRequestError("Quote request ID is required.", "VALIDATION");
+  }
 
   await db.transaction(async (tx) => {
     const existingRows = await tx
-      .select()
+      .select({
+        id: quoteRequests.id,
+        status: quoteRequests.status,
+      })
       .from(quoteRequests)
       .where(
         and(
-          eq(quoteRequests.id, input.id),
+          eq(quoteRequests.id, trimmedId),
           eq(quoteRequests.workspaceId, validWorkspaceId),
         ),
       )
+      .for("update")
       .limit(1);
 
     const existing = existingRows[0];
@@ -242,74 +685,22 @@ export async function updateQuoteRequest(
 
     if (existing.status !== "draft") {
       throw new QuoteRequestError(
-        `This quote request is already ${existing.status} and cannot be edited here. View it at ${editUrl}`,
+        "Only drafts can be deleted.",
         "CONFLICT",
       );
     }
 
     await tx
-      .update(quoteRequests)
-      .set({
-        title: input.title ?? existing.title,
-        summary: input.summary ?? existing.summary,
-        deliveryLocation: input.deliveryLocation ?? existing.deliveryLocation,
-        neededBy: input.neededBy ?? existing.neededBy,
-        deadline: input.deadline ?? existing.deadline,
-        currency: input.currency ?? existing.currency,
-        updatedAt: new Date(),
-      })
+      .delete(quoteRequests)
       .where(
         and(
-          eq(quoteRequests.id, input.id),
+          eq(quoteRequests.id, trimmedId),
           eq(quoteRequests.workspaceId, validWorkspaceId),
         ),
       );
-
-    if (input.items !== undefined) {
-      await tx
-        .delete(requestItems)
-        .where(eq(requestItems.requestId, input.id));
-      await tx.insert(requestItems).values(
-        input.items.map((item, idx) => ({
-          id: randomUUID(),
-          requestId: input.id,
-          position: idx + 1,
-          name: item.name,
-          specification: item.specification,
-          quantity: item.quantity,
-          unit: item.unit,
-        })),
-      );
-    }
-
-    if (input.vendors !== undefined) {
-      await tx
-        .delete(invitedVendors)
-        .where(eq(invitedVendors.requestId, input.id));
-      if (input.vendors.length > 0) {
-        await tx.insert(invitedVendors).values(
-          input.vendors.map((vendor) => ({
-            id: randomUUID(),
-            requestId: input.id,
-            name: vendor.name,
-            token: randomBytes(24).toString("base64url"),
-          })),
-        );
-      }
-    }
-
-    await tx.insert(activity).values({
-      id: randomUUID(),
-      requestId: input.id,
-      message: "Draft updated.",
-    });
   });
 
-  return {
-    id: input.id,
-    status: "draft" as const,
-    editUrl,
-  };
+  return { id: trimmedId, deleted: true as const };
 }
 
 export async function listQuoteRequests(
