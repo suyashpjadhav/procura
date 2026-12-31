@@ -1,0 +1,25 @@
+@import "tailwindcss";
+
+:root {
+  --bg: #ffffff;
+  --mist: #f4f6f5;
+  --brand: #164e42;
+  --ink: #10231d;
+  --soft: #3d4743;
+  --muted: #5c6662;
+  --line: #dfe3e1;
+  --control: #808b86;
+  --best: #8be3b8;
+  --best-text: #0f6b47;
+  --best-tint: #e8f7ef;
+  --wait-text: #7a4f00;
+  --wait-tint: #fff1d6;
+  --error: #b42318;
+  --draft-tint: #e9eceb;
+}
+
+body {
+  background-color: var(--bg);
+  color: var(--ink);
+  font-family: var(--font-ibm-plex-sans), sans-serif;
+}
