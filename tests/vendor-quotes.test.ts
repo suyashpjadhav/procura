@@ -20,7 +20,10 @@ import {
   markVendorOpened,
   submitVendorQuote,
 } from "@/lib/vendor-quotes";
-import { createExampleRequest } from "@/scripts/example-request";
+import {
+  createExampleRequest,
+  resetExampleRequest,
+} from "@/scripts/example-request";
 import { seedDemoWorkspace } from "@/scripts/seed";
 import { setupTestDb } from "./helpers/pglite";
 
@@ -416,5 +419,101 @@ describe("vendor quotes, comparison ties, choosing, and isolation", () => {
     expect(new Date(detailAfterSubmit.updatedAt).getTime()).toBeGreaterThan(
       new Date(detailAfterOpen.updatedAt).getTime(),
     );
+  });
+
+  it("resetExampleRequest is idempotent and leaves other requests and workspaces untouched", async () => {
+    const now = new Date("2027-01-01T10:00:00Z");
+    const seeded = await seedDemoWorkspace({
+      email: "reset-example@example.com",
+      password: "Password123!",
+    });
+
+    const otherDemoReq = await createQuoteRequest(
+      seeded.workspaceId,
+      {
+        title: "Other Demo Request",
+        summary: "Keep me untouched",
+        deliveryLocation: "Mumbai",
+        neededBy: "2027-02-10",
+        deadline: "2027-01-25",
+        currency: "INR",
+        items: [
+          {
+            name: "Desk",
+            specification: "",
+            quantity: 5,
+            unit: "pcs",
+          },
+        ],
+        vendors: [{ name: "Vendor X" }],
+      },
+      "manual",
+    );
+
+    const otherWsPuneReq = await createQuoteRequest(
+      workspaceA,
+      {
+        title: "Pune office equipment",
+        summary: "Same title in another workspace",
+        deliveryLocation: "Pune",
+        neededBy: "2027-02-10",
+        deadline: "2027-01-25",
+        currency: "INR",
+        items: [
+          {
+            name: "Monitor",
+            specification: "",
+            quantity: 3,
+            unit: "pcs",
+          },
+        ],
+        vendors: [{ name: "Vendor Y" }],
+      },
+      "manual",
+    );
+
+    const first = await resetExampleRequest(now);
+    expect(first.deletedCount).toBe(0);
+
+    const second = await resetExampleRequest(now);
+    expect(second.deletedCount).toBe(1);
+    expect(second.id).not.toBe(first.id);
+
+    const demoRequests = await ctx.db.query.quoteRequests.findMany({
+      where: (t, { eq }) => eq(t.workspaceId, seeded.workspaceId),
+    });
+    const puneRequests = demoRequests.filter(
+      (r) => r.title === "Pune office equipment",
+    );
+    expect(puneRequests).toHaveLength(1);
+    expect(puneRequests[0].id).toBe(second.id);
+
+    const detail = await getQuoteRequestDetail(seeded.workspaceId, second.id);
+    expect(detail.status).toBe("published");
+    expect(detail.recommendationQuoteId).toBeNull();
+    expect(detail.recommendationText).toBeNull();
+    expect(detail.comparison.quotes).toHaveLength(2);
+    expect(detail.vendors).toHaveLength(3);
+    expect(
+      detail.vendors.find((v) => v.name === "Deccan Tech")?.repliedAt,
+    ).not.toBeNull();
+    expect(
+      detail.vendors.find((v) => v.name === "Narmada Office Systems")?.repliedAt,
+    ).not.toBeNull();
+    expect(
+      detail.vendors.find((v) => v.name === "Bluepeak Traders")?.repliedAt,
+    ).toBeNull();
+
+    const untouchedDemo = await getQuoteRequestDetail(
+      seeded.workspaceId,
+      otherDemoReq.id,
+    );
+    expect(untouchedDemo.title).toBe("Other Demo Request");
+
+    const untouchedOtherWs = await getQuoteRequestDetail(
+      workspaceA,
+      otherWsPuneReq.id,
+    );
+    expect(untouchedOtherWs.title).toBe("Pune office equipment");
   });
 });
