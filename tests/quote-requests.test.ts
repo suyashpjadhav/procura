@@ -12,12 +12,16 @@ import {
 import {
   QuoteRequestError,
   createQuoteRequest,
+  deleteQuoteRequest,
   getQuoteComparison,
+  getQuoteRequestDetail,
   isDeadlinePassed,
   listQuoteRequests,
+  publishQuoteRequest,
   saveRecommendation,
   updateQuoteRequest,
 } from "@/lib/quote-requests";
+import { createSampleDraft } from "@/scripts/sample-draft";
 import { seedDemoWorkspace } from "@/scripts/seed";
 import { setupTestDb } from "./helpers/pglite";
 
@@ -240,5 +244,217 @@ describe("quote-requests", () => {
         password: "Password123!",
       }),
     ).rejects.toThrow("already exists");
+  });
+
+  it("edits drafts while preserving existing item IDs and vendor tokens, and rejects stale updatedAt", async () => {
+    const created = await createQuoteRequest(workspaceA, {
+      title: "Office chairs",
+      summary: "Ergonomic chairs",
+      deliveryLocation: "Bengaluru",
+      neededBy: "2027-02-20",
+      deadline: "2027-02-10",
+      currency: "INR",
+      items: [
+        { name: "Mesh chair", specification: "Black", quantity: 10, unit: "pcs" },
+        { name: "Footrest", specification: "", quantity: 10, unit: "pcs" },
+      ],
+      vendors: [{ name: "Chair Co" }],
+    });
+
+    const initial = await getQuoteRequestDetail(workspaceA, created.id);
+    const originalChairId = initial.items[0].id;
+    const originalFootrestId = initial.items[1].id;
+    const originalVendorId = initial.vendors[0].id;
+    const originalVendorToken = initial.vendors[0].token;
+
+    // Reorder items, rename vendor, add a second vendor, change currency
+    const updated = await updateQuoteRequest(workspaceA, {
+      id: created.id,
+      title: "Office chairs & footrests",
+      currency: "USD",
+      expectedUpdatedAt: initial.updatedAt,
+      items: [
+        {
+          id: originalFootrestId,
+          name: "Footrest",
+          specification: "Adjustable",
+          quantity: 10,
+          unit: "pcs",
+        },
+        {
+          id: originalChairId,
+          name: "Mesh chair",
+          specification: "Black",
+          quantity: 12,
+          unit: "pcs",
+        },
+      ],
+      vendors: [
+        { id: originalVendorId, name: "Chair Co Ltd" },
+        { name: "Ergo Supply" },
+      ],
+    });
+
+    const after = await getQuoteRequestDetail(workspaceA, created.id);
+    expect(after.title).toBe("Office chairs & footrests");
+    expect(after.currency).toBe("USD");
+    expect(after.items[0].id).toBe(originalFootrestId);
+    expect(after.items[1].id).toBe(originalChairId);
+    expect(after.items[1].quantity).toBe(12);
+
+    const keptVendor = after.vendors.find((v) => v.id === originalVendorId)!;
+    expect(keptVendor.name).toBe("Chair Co Ltd");
+    expect(keptVendor.token).toBe(originalVendorToken);
+    expect(after.vendors).toHaveLength(2);
+
+    // Stale expectedUpdatedAt must be rejected
+    await expect(
+      updateQuoteRequest(workspaceA, {
+        id: created.id,
+        title: "Stale overwrite",
+        expectedUpdatedAt: initial.updatedAt,
+      }),
+    ).rejects.toThrow("updated elsewhere");
+
+    // Current updatedAt succeeds
+    await expect(
+      updateQuoteRequest(workspaceA, {
+        id: created.id,
+        title: "Fresh update",
+        expectedUpdatedAt: updated.updatedAt,
+      }),
+    ).resolves.toMatchObject({ id: created.id, status: "draft" });
+  });
+
+  it("enforces publish rules, rolls back edits on failed publish, and locks published requests", async () => {
+    const created = await createQuoteRequest(workspaceA, {
+      title: "Printers",
+      summary: "Laser printers",
+      deliveryLocation: "Pune",
+      neededBy: "2027-02-20",
+      deadline: "2027-02-10",
+      items: [{ name: "Laser Printer", quantity: 2, unit: "pcs" }],
+    });
+
+    const before = await getQuoteRequestDetail(workspaceA, created.id);
+
+    // Attempt publish with edits (new title) but no vendors and a past deadline
+    await expect(
+      publishQuoteRequest(
+        workspaceA,
+        created.id,
+        {
+          title: "Changed before failed publish",
+          deadline: "2027-01-01",
+          vendors: [],
+        },
+        new Date("2027-01-15T10:00:00.000Z"),
+      ),
+    ).rejects.toThrow(
+      "Add at least one vendor before you publish. Choose a quote deadline that has not passed in Asia/Kolkata.",
+    );
+
+    // Draft must remain completely unchanged after failed publish
+    const afterFailed = await getQuoteRequestDetail(workspaceA, created.id);
+    expect(afterFailed.status).toBe("draft");
+    expect(afterFailed.title).toBe(before.title);
+    expect(afterFailed.deadline).toBe(before.deadline);
+    expect(afterFailed.vendors).toHaveLength(0);
+
+    // Valid publish with inline vendor edit succeeds in one transaction
+    const published = await publishQuoteRequest(
+      workspaceA,
+      created.id,
+      {
+        title: "Printers (final)",
+        deadline: "2027-02-10",
+        vendors: [{ name: "PrintWorld" }],
+      },
+      new Date("2027-01-15T10:00:00.000Z"),
+    );
+    expect(published.status).toBe("published");
+
+    const afterPublish = await getQuoteRequestDetail(workspaceA, created.id);
+    expect(afterPublish.status).toBe("published");
+    expect(afterPublish.title).toBe("Printers (final)");
+    expect(afterPublish.vendors).toHaveLength(1);
+
+    // Published request is locked against editing, re-publishing, and deleting
+    await expect(
+      updateQuoteRequest(workspaceA, { id: created.id, title: "Edit after publish" }),
+    ).rejects.toThrow("already published");
+
+    await expect(
+      publishQuoteRequest(workspaceA, created.id),
+    ).rejects.toThrow("already published");
+
+    await expect(
+      deleteQuoteRequest(workspaceA, created.id),
+    ).rejects.toThrow("Only drafts can be deleted.");
+  });
+
+  it("deletes drafts only and enforces workspace isolation on open, edit, publish, and delete", async () => {
+    const created = await createQuoteRequest(workspaceA, {
+      title: "Draft to delete",
+      summary: "Temporary",
+      deliveryLocation: "Chennai",
+      neededBy: "2027-03-01",
+      deadline: "2027-02-15",
+      items: [{ name: "Router", quantity: 3, unit: "pcs" }],
+      vendors: [{ name: "NetGear Vendor" }],
+    });
+
+    // Workspace B cannot open, edit, publish, or delete Workspace A's draft
+    await expect(
+      getQuoteRequestDetail(workspaceB, created.id),
+    ).rejects.toThrow("not found in this workspace");
+
+    await expect(
+      updateQuoteRequest(workspaceB, { id: created.id, title: "Hijack" }),
+    ).rejects.toThrow("not found in this workspace");
+
+    await expect(
+      publishQuoteRequest(
+        workspaceB,
+        created.id,
+        undefined,
+        new Date("2027-01-15T10:00:00.000Z"),
+      ),
+    ).rejects.toThrow("not found in this workspace");
+
+    await expect(
+      deleteQuoteRequest(workspaceB, created.id),
+    ).rejects.toThrow("not found in this workspace");
+
+    // Workspace A can delete its own draft
+    await expect(deleteQuoteRequest(workspaceA, created.id)).resolves.toEqual({
+      id: created.id,
+      deleted: true,
+    });
+
+    await expect(
+      getQuoteRequestDetail(workspaceA, created.id),
+    ).rejects.toThrow("not found in this workspace");
+  });
+
+  it("createSampleDraft creates the Indore office setup Claude draft in Demo Company", async () => {
+    const demo = await seedDemoWorkspace({
+      email: "demo-sample@example.com",
+      password: "Password123!",
+    });
+
+    // 2027-01-01T10:00:00+05:30 -> deadline 2027-01-10, neededBy 2027-01-25
+    const now = new Date("2027-01-01T04:30:00.000Z");
+    const created = await createSampleDraft(now);
+    const detail = await getQuoteRequestDetail(demo.workspaceId, created.id);
+
+    expect(detail.title).toBe("Indore office setup");
+    expect(detail.deliveryLocation).toBe("Indore");
+    expect(detail.source).toBe("claude");
+    expect(detail.status).toBe("draft");
+    expect(detail.deadline).toBe("2027-01-10");
+    expect(detail.neededBy).toBe("2027-01-25");
+    expect(detail.vendors).toHaveLength(0);
+    expect(detail.items.map((i) => i.quantity)).toEqual([25, 20, 20]);
   });
 });
