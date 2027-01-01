@@ -184,6 +184,7 @@ export function RequestDetailClient({
   initialDetail: RequestDetailData;
 }) {
   const router = useRouter();
+  const [prevInitialDetail, setPrevInitialDetail] = useState(initialDetail);
   const [detail, setDetail] = useState<RequestDetailData>(initialDetail);
   const [form, setForm] = useState<DraftFormState>(() =>
     toDraftFormState(initialDetail),
@@ -195,6 +196,25 @@ export function RequestDetailClient({
   const [remoteChanged, setRemoteChanged] = useState(false);
   const [latestRemoteDetail, setLatestRemoteDetail] =
     useState<RequestDetailData | null>(null);
+
+  if (initialDetail !== prevInitialDetail) {
+    setPrevInitialDetail(initialDetail);
+    if (
+      initialDetail.updatedAt !== loadedUpdatedAt ||
+      initialDetail.status !== detail.status
+    ) {
+      if (!isDirty || initialDetail.status !== "draft") {
+        setDetail(initialDetail);
+        setForm(toDraftFormState(initialDetail));
+        setLoadedUpdatedAt(initialDetail.updatedAt);
+        setRemoteChanged(false);
+        setLatestRemoteDetail(null);
+      } else {
+        setRemoteChanged(true);
+        setLatestRemoteDetail(initialDetail);
+      }
+    }
+  }
 
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [formError, setFormError] = useState<string | null>(null);
@@ -215,6 +235,9 @@ export function RequestDetailClient({
   const [savingRecommendation, setSavingRecommendation] = useState(false);
   const [recommendationSavedNotice, setRecommendationSavedNotice] =
     useState(false);
+  const [recommendationError, setRecommendationError] = useState<string | null>(
+    null,
+  );
 
   const [choosingQuote, setChoosingQuote] = useState<{
     quoteId: string;
@@ -378,6 +401,7 @@ export function RequestDetailClient({
       }
 
       await refreshFromServer();
+      router.refresh();
       setSavedNotice(true);
     } finally {
       setSaving(false);
@@ -450,6 +474,7 @@ export function RequestDetailClient({
 
       setShowPublishConfirm(false);
       await refreshFromServer();
+      router.refresh();
     } finally {
       setPublishing(false);
     }
@@ -474,6 +499,7 @@ export function RequestDetailClient({
 
   async function handleSaveRecommendation() {
     setFormError(null);
+    setRecommendationError(null);
     setRecommendationSavedNotice(false);
     setSavingRecommendation(true);
     try {
@@ -482,11 +508,14 @@ export function RequestDetailClient({
         reasoning: recommendationText,
       });
       if (!result.ok) {
-        setFormError(result.formError ?? "Could not save recommendation.");
+        setRecommendationError(
+          result.formError ?? "Could not save recommendation.",
+        );
         return;
       }
       setRecommendationDirty(false);
       await refreshFromServer();
+      router.refresh();
       setRecommendationSavedNotice(true);
     } finally {
       setSavingRecommendation(false);
@@ -509,6 +538,7 @@ export function RequestDetailClient({
       }
       setChoosingQuote(null);
       await refreshFromServer();
+      router.refresh();
     } finally {
       setChoosing(false);
     }
@@ -1241,9 +1271,18 @@ export function RequestDetailClient({
                     setRecommendationText(e.target.value);
                     setRecommendationDirty(true);
                     setRecommendationSavedNotice(false);
+                    setRecommendationError(null);
                   }}
                   className="w-full rounded-[6px] border border-[var(--control)] bg-[var(--bg)] px-3 py-2.5 text-[16px] text-[var(--ink)] focus:outline-2 focus:outline-offset-2 focus:outline-[var(--brand)]"
                 />
+                {recommendationError && (
+                  <p
+                    role="alert"
+                    className="text-[14px] font-medium text-[var(--error)]"
+                  >
+                    {recommendationError}
+                  </p>
+                )}
                 <div className="flex flex-wrap items-center gap-3">
                   <button
                     type="button"

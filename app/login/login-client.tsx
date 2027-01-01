@@ -4,6 +4,19 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { authClient } from "@/lib/auth-client";
+import {
+  PASSWORD_MAX_LENGTH,
+  PASSWORD_MIN_LENGTH,
+} from "@/lib/password-rules";
+
+interface SignupFieldErrors {
+  name?: string;
+  email?: string;
+  password?: string;
+  emailAlreadyExists?: boolean;
+}
+
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 export function LoginClient({
   initialMode = "signin",
@@ -17,12 +30,35 @@ export function LoginClient({
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [fieldErrors, setFieldErrors] = useState<SignupFieldErrors>({});
   const [submitting, setSubmitting] = useState(false);
 
   async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setShowPassword(false);
     setError(null);
+    setFieldErrors({});
+
+    if (mode === "signup") {
+      const nextErrors: SignupFieldErrors = {};
+      if (!name.trim()) {
+        nextErrors.name = "Enter your name.";
+      }
+      if (!EMAIL_PATTERN.test(email.trim())) {
+        nextErrors.email = "Enter a valid email address.";
+      }
+      if (password.length < PASSWORD_MIN_LENGTH) {
+        nextErrors.password = `Use at least ${PASSWORD_MIN_LENGTH} characters.`;
+      } else if (password.length > PASSWORD_MAX_LENGTH) {
+        nextErrors.password = `Use ${PASSWORD_MAX_LENGTH} characters or fewer.`;
+      }
+
+      if (Object.keys(nextErrors).length > 0) {
+        setFieldErrors(nextErrors);
+        return;
+      }
+    }
+
     setSubmitting(true);
 
     try {
@@ -48,10 +84,29 @@ export function LoginClient({
           password,
         });
         if (result.error) {
-          if (result.error.status === 429) {
+          const code = result.error.code;
+          if (
+            code === "USER_ALREADY_EXISTS_USE_ANOTHER_EMAIL" ||
+            code === "USER_ALREADY_EXISTS"
+          ) {
+            setFieldErrors({
+              email: "This email already has an account.",
+              emailAlreadyExists: true,
+            });
+          } else if (code === "PASSWORD_TOO_SHORT") {
+            setFieldErrors({
+              password: `Use at least ${PASSWORD_MIN_LENGTH} characters.`,
+            });
+          } else if (code === "PASSWORD_TOO_LONG") {
+            setFieldErrors({
+              password: `Use ${PASSWORD_MAX_LENGTH} characters or fewer.`,
+            });
+          } else if (code === "VALIDATION_ERROR") {
+            setError("Check your name and email address.");
+          } else if (result.error.status === 429) {
             setError("Too many attempts. Try again in 15 minutes.");
           } else {
-            setError(result.error.message ?? "Could not create your account.");
+            setError("Something went wrong on our side. Try again in a moment.");
           }
           return;
         }
@@ -86,7 +141,11 @@ export function LoginClient({
             : "Create a workspace to start collecting vendor quotes."}
         </p>
 
-        <form onSubmit={handleSubmit} className="space-y-5">
+        <form
+          onSubmit={handleSubmit}
+          noValidate={mode === "signup"}
+          className="space-y-5"
+        >
           {mode === "signup" && (
             <div>
               <label
@@ -101,10 +160,28 @@ export function LoginClient({
                 type="text"
                 required
                 autoComplete="name"
+                aria-invalid={Boolean(fieldErrors.name)}
                 value={name}
-                onChange={(e) => setName(e.target.value)}
-                className="h-[44px] w-full rounded-[6px] border border-[var(--control)] bg-[var(--bg)] px-3 text-[16px] text-[var(--ink)] focus:outline-2 focus:outline-offset-2 focus:outline-[var(--brand)]"
+                onChange={(e) => {
+                  setName(e.target.value);
+                  if (fieldErrors.name) {
+                    setFieldErrors((prev) => ({ ...prev, name: undefined }));
+                  }
+                }}
+                className={`h-[44px] w-full rounded-[6px] border bg-[var(--bg)] px-3 text-[16px] text-[var(--ink)] focus:outline-2 focus:outline-offset-2 focus:outline-[var(--brand)] ${
+                  fieldErrors.name
+                    ? "border-[var(--error)]"
+                    : "border-[var(--control)]"
+                }`}
               />
+              {fieldErrors.name && (
+                <p
+                  role="alert"
+                  className="mt-1.5 text-[14px] font-medium text-[var(--error)]"
+                >
+                  {fieldErrors.name}
+                </p>
+              )}
             </div>
           )}
 
@@ -121,10 +198,49 @@ export function LoginClient({
               type="email"
               required
               autoComplete="email"
+              aria-invalid={Boolean(fieldErrors.email)}
               value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              className="h-[44px] w-full rounded-[6px] border border-[var(--control)] bg-[var(--bg)] px-3 text-[16px] text-[var(--ink)] focus:outline-2 focus:outline-offset-2 focus:outline-[var(--brand)]"
+              onChange={(e) => {
+                setEmail(e.target.value);
+                if (fieldErrors.email || fieldErrors.emailAlreadyExists) {
+                  setFieldErrors((prev) => ({
+                    ...prev,
+                    email: undefined,
+                    emailAlreadyExists: false,
+                  }));
+                }
+              }}
+              className={`h-[44px] w-full rounded-[6px] border bg-[var(--bg)] px-3 text-[16px] text-[var(--ink)] focus:outline-2 focus:outline-offset-2 focus:outline-[var(--brand)] ${
+                fieldErrors.email
+                  ? "border-[var(--error)]"
+                  : "border-[var(--control)]"
+              }`}
             />
+            {fieldErrors.email && (
+              <p
+                role="alert"
+                className="mt-1.5 text-[14px] font-medium text-[var(--error)]"
+              >
+                {fieldErrors.email}
+                {fieldErrors.emailAlreadyExists && (
+                  <>
+                    {" "}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMode("signin");
+                        setShowPassword(false);
+                        setError(null);
+                        setFieldErrors({});
+                      }}
+                      className="font-medium text-[var(--brand)] underline focus:outline-2 focus:outline-offset-2 focus:outline-[var(--brand)]"
+                    >
+                      Sign in instead
+                    </button>
+                  </>
+                )}
+              </p>
+            )}
           </div>
 
           <div>
@@ -140,13 +256,29 @@ export function LoginClient({
                 name="password"
                 type={showPassword ? "text" : "password"}
                 required
-                minLength={8}
+                minLength={PASSWORD_MIN_LENGTH}
+                maxLength={
+                  mode === "signup" ? PASSWORD_MAX_LENGTH : undefined
+                }
                 autoComplete={
                   mode === "signin" ? "current-password" : "new-password"
                 }
+                aria-invalid={Boolean(fieldErrors.password)}
                 value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                className="h-[44px] w-full rounded-[6px] border border-[var(--control)] bg-[var(--bg)] pl-3 pr-12 text-[16px] text-[var(--ink)] focus:outline-2 focus:outline-offset-2 focus:outline-[var(--brand)]"
+                onChange={(e) => {
+                  setPassword(e.target.value);
+                  if (fieldErrors.password) {
+                    setFieldErrors((prev) => ({
+                      ...prev,
+                      password: undefined,
+                    }));
+                  }
+                }}
+                className={`h-[44px] w-full rounded-[6px] border bg-[var(--bg)] pl-3 pr-12 text-[16px] text-[var(--ink)] focus:outline-2 focus:outline-offset-2 focus:outline-[var(--brand)] ${
+                  fieldErrors.password
+                    ? "border-[var(--error)]"
+                    : "border-[var(--control)]"
+                }`}
               />
               <button
                 type="button"
@@ -191,8 +323,37 @@ export function LoginClient({
               </button>
             </div>
             {mode === "signup" && (
-              <p className="mt-1.5 text-[14px] text-[var(--muted)]">
-                At least 8 characters
+              <p
+                className={`mt-1.5 flex items-center gap-1.5 text-[14px] ${
+                  password.length >= PASSWORD_MIN_LENGTH
+                    ? "font-medium text-[var(--best-text)]"
+                    : "text-[var(--muted)]"
+                }`}
+              >
+                {password.length >= PASSWORD_MIN_LENGTH && (
+                  <svg
+                    width="16"
+                    height="16"
+                    viewBox="0 0 16 16"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  >
+                    <path d="M3.5 8.5 6.5 11.5 12.5 4.5" />
+                  </svg>
+                )}
+                At least {PASSWORD_MIN_LENGTH} characters
+              </p>
+            )}
+            {fieldErrors.password && (
+              <p
+                role="alert"
+                className="mt-1.5 text-[14px] font-medium text-[var(--error)]"
+              >
+                {fieldErrors.password}
               </p>
             )}
           </div>
@@ -231,6 +392,7 @@ export function LoginClient({
                   setMode("signup");
                   setShowPassword(false);
                   setError(null);
+                  setFieldErrors({});
                 }}
                 className="font-medium text-[var(--brand)] underline focus:outline-2 focus:outline-offset-2 focus:outline-[var(--brand)]"
               >
@@ -246,6 +408,7 @@ export function LoginClient({
                   setMode("signin");
                   setShowPassword(false);
                   setError(null);
+                  setFieldErrors({});
                 }}
                 className="font-medium text-[var(--brand)] underline focus:outline-2 focus:outline-offset-2 focus:outline-[var(--brand)]"
               >

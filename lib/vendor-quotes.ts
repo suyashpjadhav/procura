@@ -268,7 +268,7 @@ export async function markVendorOpened(
     return { ok: false };
   }
 
-  await db
+  const updated = await db
     .update(invitedVendors)
     .set({ firstOpenedAt: now })
     .where(
@@ -276,7 +276,15 @@ export async function markVendorOpened(
         eq(invitedVendors.id, vendor.id),
         isNull(invitedVendors.firstOpenedAt),
       ),
-    );
+    )
+    .returning({ id: invitedVendors.id });
+
+  if (updated.length > 0) {
+    await db
+      .update(quoteRequests)
+      .set({ updatedAt: now })
+      .where(eq(quoteRequests.id, vendor.requestId));
+  }
 
   return { ok: true };
 }
@@ -534,6 +542,11 @@ export async function submitVendorQuote(
         : `${vendor.name} submitted a quote.`,
       createdAt: now,
     });
+
+    await tx
+      .update(quoteRequests)
+      .set({ updatedAt: now })
+      .where(eq(quoteRequests.id, request.id));
 
     return {
       quoteId,

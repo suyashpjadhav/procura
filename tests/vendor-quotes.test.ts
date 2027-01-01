@@ -359,4 +359,62 @@ describe("vendor quotes, comparison ties, choosing, and isolation", () => {
 
     await expect(createExampleRequest(now)).rejects.toThrow("already exists");
   });
+
+  it("advances quoteRequests.updatedAt when a vendor opens or submits a quote", async () => {
+    const t0 = new Date("2027-01-01T10:00:00Z");
+    const created = await createQuoteRequest(
+      workspaceA,
+      {
+        title: "Office chairs",
+        summary: "Ergonomic chairs",
+        deliveryLocation: "Bengaluru",
+        neededBy: "2027-02-01",
+        deadline: "2027-01-20",
+        currency: "INR",
+        items: [
+          {
+            name: "Chair",
+            specification: "Mesh back",
+            quantity: 10,
+            unit: "pcs",
+          },
+        ],
+        vendors: [{ name: "Apex Seating" }],
+      },
+      "manual",
+    );
+
+    const published = await publishQuoteRequest(workspaceA, created.id, undefined, t0);
+    const detailAfterPublish = await getQuoteRequestDetail(workspaceA, created.id);
+    const token = detailAfterPublish.vendors[0].token;
+    const itemId = detailAfterPublish.items[0].id;
+
+    const t1 = new Date("2027-01-01T10:05:00Z");
+    await markVendorOpened(token, t1);
+    const detailAfterOpen = await getQuoteRequestDetail(workspaceA, created.id);
+    expect(new Date(detailAfterOpen.updatedAt).getTime()).toBeGreaterThan(
+      new Date(published.updatedAt).getTime(),
+    );
+
+    const t2 = new Date("2027-01-01T10:10:00Z");
+    await submitVendorQuote(
+      token,
+      {
+        deliveryDays: 5,
+        lines: [
+          {
+            itemId,
+            cantSupply: false,
+            unitPrice: "8500",
+            taxPercent: "18",
+          },
+        ],
+      },
+      t2,
+    );
+    const detailAfterSubmit = await getQuoteRequestDetail(workspaceA, created.id);
+    expect(new Date(detailAfterSubmit.updatedAt).getTime()).toBeGreaterThan(
+      new Date(detailAfterOpen.updatedAt).getTime(),
+    );
+  });
 });

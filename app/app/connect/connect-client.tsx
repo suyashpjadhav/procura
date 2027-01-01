@@ -1,5 +1,6 @@
 "use client";
 
+import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { formatTimestampIst } from "@/lib/format";
 import { createApiKeyAction, revokeApiKeyAction } from "./actions";
@@ -23,11 +24,20 @@ export function ConnectClient({
   mcpUrl: string;
   initialKeys: ApiKeyItem[];
 }) {
+  const router = useRouter();
+  const [prevInitialKeys, setPrevInitialKeys] = useState(initialKeys);
   const [keys, setKeys] = useState<ApiKeyItem[]>(initialKeys);
+
+  if (initialKeys !== prevInitialKeys) {
+    setPrevInitialKeys(initialKeys);
+    setKeys(initialKeys);
+  }
+
   const [keyName, setKeyName] = useState("");
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
   const [newKey, setNewKey] = useState<{
+    id: string;
     name: string;
     key: string;
   } | null>(null);
@@ -68,6 +78,7 @@ export function ConnectClient({
       }
 
       setNewKey({
+        id: result.apiKey.id,
         name: result.apiKey.name,
         key: result.apiKey.key,
       });
@@ -81,6 +92,7 @@ export function ConnectClient({
         ...prev,
       ]);
       setKeyName("");
+      router.refresh();
     } catch {
       setCreateError("Could not create the API key. Try again.");
     } finally {
@@ -99,8 +111,11 @@ export function ConnectClient({
         setRevokeError(result.error);
         return;
       }
-      setKeys((prev) => prev.filter((k) => k.id !== confirmRevoke.id));
+      const revokedId = confirmRevoke.id;
+      setKeys((prev) => prev.filter((k) => k.id !== revokedId));
+      setNewKey((prev) => (prev?.id === revokedId ? null : prev));
       setConfirmRevoke(null);
+      router.refresh();
     } catch {
       setRevokeError("Could not revoke the key. Try again.");
     } finally {
