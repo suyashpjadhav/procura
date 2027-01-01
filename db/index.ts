@@ -37,6 +37,12 @@ export function getDb(): Database {
       connectionString,
       max: 10,
       idleTimeoutMillis: 30_000,
+      connectionTimeoutMillis: 10_000,
+    });
+    poolInstance.on("error", (err) => {
+      const maybeCode = "code" in err ? err.code : undefined;
+      const code = typeof maybeCode === "string" ? maybeCode : "UNKNOWN";
+      console.error("Database pool error:", code);
     });
     attachDatabasePool(poolInstance);
     dbInstance = drizzle(poolInstance, { schema });

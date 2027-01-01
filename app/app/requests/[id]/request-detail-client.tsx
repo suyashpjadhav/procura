@@ -1326,11 +1326,11 @@ export function RequestDetailClient({
                         return (
                           <th key={quote.quoteId} className="min-w-[200px] p-0 align-bottom font-normal">
                             {isBest ? (
-                              <div className="rounded-t-[6px] bg-[var(--best)] px-3 py-1.5 text-[14px] font-medium text-[var(--ink)]">
+                              <div className="best-cap bg-[var(--best)] px-5 py-1.5 text-center text-[14px] font-medium text-[var(--ink)]">
                                 Best complete price
                               </div>
                             ) : isChosen ? (
-                              <div className="rounded-t-[6px] bg-[var(--best)] px-3 py-1.5 text-[14px] font-medium text-[var(--ink)]">
+                              <div className="best-cap bg-[var(--best)] px-5 py-1.5 text-center text-[14px] font-medium text-[var(--ink)]">
                                 Chosen vendor
                               </div>
                             ) : null}
@@ -1436,7 +1436,7 @@ export function RequestDetailClient({
                                   line.unitPriceMinor,
                                   detail.currency,
                                 )}{" "}
-                                / {item.unit}
+                                each
                               </div>
                               {line.isLowestUnitPrice && (
                                 <div className="text-[14px] font-medium text-[var(--best-text)]">

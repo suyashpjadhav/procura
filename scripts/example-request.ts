@@ -62,6 +62,12 @@ export async function createExampleRequest(now: Date = new Date()) {
     );
   }
 
+  const createdAt = new Date(now.getTime() - 2 * 24 * 60 * 60 * 1000);
+  const publishedAt = new Date(createdAt.getTime() + 10 * 60 * 1000);
+  const deccanRepliedAt = new Date(now.getTime() - 24 * 60 * 60 * 1000);
+  const narmadaRepliedAt = new Date(now.getTime() - 3 * 60 * 60 * 1000);
+  const validUntil = addDaysIst(30, now);
+
   const created = await createQuoteRequest(
     workspace.id,
     {
@@ -98,9 +104,10 @@ export async function createExampleRequest(now: Date = new Date()) {
       ],
     },
     "claude",
+    createdAt,
   );
 
-  await publishQuoteRequest(workspace.id, created.id, undefined, now);
+  await publishQuoteRequest(workspace.id, created.id, undefined, publishedAt);
 
   const detail = await getQuoteRequestDetail(workspace.id, created.id);
   const laptop = detail.items[0];
@@ -112,32 +119,36 @@ export async function createExampleRequest(now: Date = new Date()) {
     (v) => v.name === "Narmada Office Systems",
   )!;
 
-  await markVendorOpened(deccan.token, now);
+  await markVendorOpened(deccan.token, deccanRepliedAt);
   await submitVendorQuote(
     deccan.token,
     {
       deliveryDays: 5,
+      validUntil,
+      note: "In stock and ready to ship. 3-year on-site warranty.",
       lines: [
         { itemId: laptop.id, cantSupply: false, unitPrice: "52,000", taxPercent: "18" },
         { itemId: chair.id, cantSupply: false, unitPrice: "5,800", taxPercent: "18" },
         { itemId: printer.id, cantSupply: false, unitPrice: "18,500", taxPercent: "18" },
       ],
     },
-    now,
+    deccanRepliedAt,
   );
 
-  await markVendorOpened(narmada.token, now);
+  await markVendorOpened(narmada.token, narmadaRepliedAt);
   await submitVendorQuote(
     narmada.token,
     {
       deliveryDays: 12,
+      validUntil,
+      note: "Laptops arrive in two batches. 1-year warranty.",
       lines: [
         { itemId: laptop.id, cantSupply: false, unitPrice: "49,500", taxPercent: "18" },
         { itemId: chair.id, cantSupply: false, unitPrice: "6,100", taxPercent: "18" },
         { itemId: printer.id, cantSupply: false, unitPrice: "19,200", taxPercent: "18" },
       ],
     },
-    now,
+    narmadaRepliedAt,
   );
 
   return {

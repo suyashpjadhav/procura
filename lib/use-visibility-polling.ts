@@ -37,7 +37,7 @@ export function useVisibilityPolling(
         document.visibilityState === "visible"
       ) {
         wasIdle = false;
-        void onPollRef.current();
+        void Promise.resolve(onPollRef.current()).catch(() => {});
       }
     };
 
@@ -46,7 +46,7 @@ export function useVisibilityPolling(
         document.visibilityState === "visible" &&
         Date.now() - lastActivityAt < IDLE_TIMEOUT_MS
       ) {
-        void onPollRef.current();
+        void Promise.resolve(onPollRef.current()).catch(() => {});
       }
     };
 
@@ -71,7 +71,7 @@ export function useVisibilityPolling(
         wasIdle = true;
         return;
       }
-      void onPollRef.current();
+      void Promise.resolve(onPollRef.current()).catch(() => {});
     }, intervalMs);
 
     return () => {
