@@ -18,9 +18,11 @@
     "db:seed:dev": "node scripts/run-dev-cmd.mjs tsx scripts/seed.ts",
     "db:sample:dev": "node scripts/run-dev-cmd.mjs tsx scripts/sample-draft.ts",
     "db:example:dev": "node scripts/run-dev-cmd.mjs tsx scripts/example-request.ts",
+    "db:example:reset:dev": "node scripts/run-dev-cmd.mjs tsx scripts/example-request.ts --reset",
     "db:migrate:prod": "node scripts/run-prod-cmd.mjs drizzle-kit migrate",
     "db:seed:prod": "node scripts/run-prod-cmd.mjs tsx scripts/seed.ts",
-    "db:example:prod": "node scripts/run-prod-cmd.mjs tsx scripts/example-request.ts"
+    "db:example:prod": "node scripts/run-prod-cmd.mjs tsx scripts/example-request.ts",
+    "db:example:reset:prod": "node scripts/run-prod-cmd.mjs tsx scripts/example-request.ts --reset"
   },
   "dependencies": {
     "@modelcontextprotocol/server": "^2",
