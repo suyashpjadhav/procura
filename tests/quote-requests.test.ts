@@ -21,6 +21,7 @@ import {
   saveRecommendation,
   updateQuoteRequest,
 } from "@/lib/quote-requests";
+import { createSampleDraft } from "@/scripts/sample-draft";
 import { seedDemoWorkspace } from "@/scripts/seed";
 import { setupTestDb } from "./helpers/pglite";
 
@@ -434,5 +435,26 @@ describe("quote-requests", () => {
     await expect(
       getQuoteRequestDetail(workspaceA, created.id),
     ).rejects.toThrow("not found in this workspace");
+  });
+
+  it("createSampleDraft creates the Indore office setup Claude draft in Demo Company", async () => {
+    const demo = await seedDemoWorkspace({
+      email: "demo-sample@example.com",
+      password: "Password123!",
+    });
+
+    // 2027-01-01T10:00:00+05:30 -> deadline 2027-01-10, neededBy 2027-01-25
+    const now = new Date("2027-01-01T04:30:00.000Z");
+    const created = await createSampleDraft(now);
+    const detail = await getQuoteRequestDetail(demo.workspaceId, created.id);
+
+    expect(detail.title).toBe("Indore office setup");
+    expect(detail.deliveryLocation).toBe("Indore");
+    expect(detail.source).toBe("claude");
+    expect(detail.status).toBe("draft");
+    expect(detail.deadline).toBe("2027-01-10");
+    expect(detail.neededBy).toBe("2027-01-25");
+    expect(detail.vendors).toHaveLength(0);
+    expect(detail.items.map((i) => i.quantity)).toEqual([25, 20, 20]);
   });
 });

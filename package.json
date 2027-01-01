@@ -16,6 +16,7 @@
     "db:generate": "drizzle-kit generate",
     "db:migrate:dev": "node scripts/run-dev-cmd.mjs drizzle-kit migrate",
     "db:seed:dev": "node scripts/run-dev-cmd.mjs tsx scripts/seed.ts",
+    "db:sample:dev": "node scripts/run-dev-cmd.mjs tsx scripts/sample-draft.ts",
     "db:migrate:prod": "node scripts/run-prod-cmd.mjs drizzle-kit migrate",
     "db:seed:prod": "node scripts/run-prod-cmd.mjs tsx scripts/seed.ts"
   },
