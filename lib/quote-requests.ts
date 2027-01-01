@@ -154,6 +154,7 @@ export async function createQuoteRequest(
   workspaceId: string,
   rawInput: CreateQuoteRequestInput,
   source: "claude" | "manual" = "claude",
+  now: Date = new Date(),
 ) {
   const validWorkspaceId = requireWorkspaceId(workspaceId);
   const parsed = createQuoteRequestSchema.safeParse(rawInput);
@@ -178,6 +179,8 @@ export async function createQuoteRequest(
       currency: input.currency,
       status: "draft",
       source,
+      createdAt: now,
+      updatedAt: now,
     });
 
     await tx.insert(requestItems).values(
@@ -210,6 +213,7 @@ export async function createQuoteRequest(
         source === "claude"
           ? "Draft created by Claude."
           : "Draft created manually.",
+      createdAt: now,
     });
   });
 

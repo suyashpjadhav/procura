@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { and, eq, isNull } from "drizzle-orm";
+import { and, desc, eq, isNull } from "drizzle-orm";
 import { db } from "@/db";
 import { apiKeys } from "@/db/schema";
 
@@ -92,6 +92,33 @@ export async function createApiKey(
     ...inserted,
     key,
   };
+}
+
+/**
+ * Lists active (non-revoked) API keys for a workspace without exposing hashes.
+ */
+export async function listApiKeys(workspaceId: string): Promise<
+  Array<{
+    id: string;
+    name: string;
+    lastFour: string;
+    createdAt: Date;
+  }>
+> {
+  if (!workspaceId.trim()) {
+    return [];
+  }
+
+  return db
+    .select({
+      id: apiKeys.id,
+      name: apiKeys.name,
+      lastFour: apiKeys.lastFour,
+      createdAt: apiKeys.createdAt,
+    })
+    .from(apiKeys)
+    .where(and(eq(apiKeys.workspaceId, workspaceId), isNull(apiKeys.revokedAt)))
+    .orderBy(desc(apiKeys.createdAt));
 }
 
 /**

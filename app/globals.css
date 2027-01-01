@@ -18,8 +18,22 @@
   --draft-tint: #e9eceb;
 }
 
+html {
+  scroll-behavior: smooth;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+}
+
 body {
   background-color: var(--bg);
   color: var(--ink);
   font-family: var(--font-ibm-plex-sans), sans-serif;
+}
+
+.best-cap {
+  clip-path: polygon(12px 0%, calc(100% - 12px) 0%, 100% 100%, 0% 100%);
 }

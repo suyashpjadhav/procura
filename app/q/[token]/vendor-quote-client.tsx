@@ -188,6 +188,7 @@ function OpenVendorQuoteForm({
   );
   const [note, setNote] = useState<string>(view.existingQuote?.note ?? "");
   const [submitting, setSubmitting] = useState(false);
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [confirmationMessage, setConfirmationMessage] = useState<string | null>(
     view.existingQuote?.submittedAt
@@ -232,13 +233,39 @@ function OpenVendorQuoteForm({
     };
   }, [lines, view.items]);
 
+  function scrollToField(elementId: string) {
+    const el = document.getElementById(elementId);
+    if (!el) return;
+    const prefersReduced =
+      typeof window !== "undefined" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    el.scrollIntoView({
+      behavior: prefersReduced ? "auto" : "smooth",
+      block: "center",
+    });
+    el.focus({ preventScroll: true });
+  }
+
   function updateLine(
     index: number,
     patch: Partial<LineFormState>,
   ) {
+    const itemId = view.items[index]?.id;
     setLines((prev) =>
       prev.map((row, idx) => (idx === index ? { ...row, ...patch } : row)),
     );
+    if (itemId) {
+      setFieldErrors((prev) => {
+        const next = { ...prev };
+        if ("unitPrice" in patch || "cantSupply" in patch) {
+          delete next[`unit-price-${itemId}`];
+        }
+        if ("taxPercent" in patch || "cantSupply" in patch) {
+          delete next[`tax-${itemId}`];
+        }
+        return next;
+      });
+    }
     setErrorMessage(null);
   }
 
@@ -246,38 +273,57 @@ function OpenVendorQuoteForm({
     e.preventDefault();
     setErrorMessage(null);
 
-    const parsedDays = Number(deliveryDays.trim());
-    if (!Number.isInteger(parsedDays) || parsedDays < 1) {
-      setErrorMessage("Enter delivery days as a whole number (at least 1).");
-      return;
-    }
-
+    const nextErrors: Record<string, string> = {};
+    let firstInvalidId: string | null = null;
     let hasPricedItem = false;
+
     for (let i = 0; i < view.items.length; i += 1) {
       const item = view.items[i];
       const line = lines[i];
       if (line.cantSupply) continue;
       const price = parsePriceToMinor(line.unitPrice);
       if (price === null) {
-        setErrorMessage(`Enter a valid unit price for "${item.name}".`);
-        return;
+        const id = `unit-price-${item.id}`;
+        nextErrors[id] = `Enter a valid unit price for "${item.name}".`;
+        if (!firstInvalidId) firstInvalidId = id;
+      } else {
+        hasPricedItem = true;
       }
       const bps = parseTaxPercentToBasisPoints(line.taxPercent);
       if (bps === null) {
-        setErrorMessage(
-          `Enter a valid tax % (0 to 100) for "${item.name}".`,
-        );
-        return;
+        const id = `tax-${item.id}`;
+        nextErrors[id] = `Enter a valid tax % (0 to 100) for "${item.name}".`;
+        if (!firstInvalidId) firstInvalidId = id;
       }
-      hasPricedItem = true;
+    }
+
+    const parsedDays = Number(deliveryDays.trim());
+    if (!Number.isInteger(parsedDays) || parsedDays < 1) {
+      nextErrors["delivery-days"] =
+        "Enter delivery days as a whole number (at least 1).";
+      if (!firstInvalidId) firstInvalidId = "delivery-days";
+    }
+
+    if (Object.keys(nextErrors).length > 0) {
+      setFieldErrors(nextErrors);
+      if (firstInvalidId) {
+        scrollToField(firstInvalidId);
+      }
+      return;
     }
 
     if (!hasPricedItem) {
+      setFieldErrors({});
       setErrorMessage(
         "Enter a unit price for at least one item before sending your quote.",
       );
+      if (view.items[0]) {
+        scrollToField(`unit-price-${view.items[0].id}`);
+      }
       return;
     }
+
+    setFieldErrors({});
 
     setSubmitting(true);
     try {
@@ -436,12 +482,27 @@ function OpenVendorQuoteForm({
                           inputMode="decimal"
                           placeholder="e.g. 49,500"
                           disabled={line.cantSupply}
+                          aria-invalid={Boolean(
+                            fieldErrors[`unit-price-${item.id}`],
+                          )}
                           value={line.unitPrice}
                           onChange={(e) =>
                             updateLine(idx, { unitPrice: e.target.value })
                           }
-                          className="h-[52px] w-full rounded-[6px] border border-[var(--control)] bg-[var(--bg)] px-3 text-[16px] tabular-nums text-[var(--ink)] disabled:bg-[var(--mist)] disabled:text-[var(--muted)] focus:outline-2 focus:outline-offset-2 focus:outline-[var(--brand)]"
+                          className={`h-[52px] w-full rounded-[6px] border bg-[var(--bg)] px-3 text-[16px] tabular-nums text-[var(--ink)] disabled:bg-[var(--mist)] disabled:text-[var(--muted)] focus:outline-2 focus:outline-offset-2 focus:outline-[var(--brand)] ${
+                            fieldErrors[`unit-price-${item.id}`]
+                              ? "border-[var(--error)]"
+                              : "border-[var(--control)]"
+                          }`}
                         />
+                        {fieldErrors[`unit-price-${item.id}`] && (
+                          <p
+                            role="alert"
+                            className="mt-1 text-[14px] font-medium text-[var(--error)]"
+                          >
+                            {fieldErrors[`unit-price-${item.id}`]}
+                          </p>
+                        )}
                       </div>
 
                       <div>
@@ -456,12 +517,25 @@ function OpenVendorQuoteForm({
                           type="text"
                           inputMode="decimal"
                           disabled={line.cantSupply}
+                          aria-invalid={Boolean(fieldErrors[`tax-${item.id}`])}
                           value={line.taxPercent}
                           onChange={(e) =>
                             updateLine(idx, { taxPercent: e.target.value })
                           }
-                          className="h-[52px] w-full rounded-[6px] border border-[var(--control)] bg-[var(--bg)] px-3 text-[16px] tabular-nums text-[var(--ink)] disabled:bg-[var(--mist)] disabled:text-[var(--muted)] focus:outline-2 focus:outline-offset-2 focus:outline-[var(--brand)]"
+                          className={`h-[52px] w-full rounded-[6px] border bg-[var(--bg)] px-3 text-[16px] tabular-nums text-[var(--ink)] disabled:bg-[var(--mist)] disabled:text-[var(--muted)] focus:outline-2 focus:outline-offset-2 focus:outline-[var(--brand)] ${
+                            fieldErrors[`tax-${item.id}`]
+                              ? "border-[var(--error)]"
+                              : "border-[var(--control)]"
+                          }`}
                         />
+                        {fieldErrors[`tax-${item.id}`] && (
+                          <p
+                            role="alert"
+                            className="mt-1 text-[14px] font-medium text-[var(--error)]"
+                          >
+                            {fieldErrors[`tax-${item.id}`]}
+                          </p>
+                        )}
                       </div>
                     </div>
 
@@ -508,13 +582,31 @@ function OpenVendorQuoteForm({
                   type="text"
                   inputMode="numeric"
                   placeholder="e.g. 7"
+                  aria-invalid={Boolean(fieldErrors["delivery-days"])}
                   value={deliveryDays}
                   onChange={(e) => {
                     setDeliveryDays(e.target.value);
+                    setFieldErrors((prev) => {
+                      const next = { ...prev };
+                      delete next["delivery-days"];
+                      return next;
+                    });
                     setErrorMessage(null);
                   }}
-                  className="h-[44px] w-full rounded-[6px] border border-[var(--control)] bg-[var(--bg)] px-3 text-[16px] tabular-nums text-[var(--ink)] focus:outline-2 focus:outline-offset-2 focus:outline-[var(--brand)]"
+                  className={`h-[44px] w-full rounded-[6px] border bg-[var(--bg)] px-3 text-[16px] tabular-nums text-[var(--ink)] focus:outline-2 focus:outline-offset-2 focus:outline-[var(--brand)] ${
+                    fieldErrors["delivery-days"]
+                      ? "border-[var(--error)]"
+                      : "border-[var(--control)]"
+                  }`}
                 />
+                {fieldErrors["delivery-days"] && (
+                  <p
+                    role="alert"
+                    className="mt-1 text-[14px] font-medium text-[var(--error)]"
+                  >
+                    {fieldErrors["delivery-days"]}
+                  </p>
+                )}
               </div>
 
               <div>
