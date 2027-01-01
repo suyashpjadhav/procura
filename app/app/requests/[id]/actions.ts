@@ -4,10 +4,14 @@ import { revalidatePath } from "next/cache";
 import { z } from "zod";
 import {
   QuoteRequestError,
+  chooseVendor,
+  chooseVendorSchema,
   deleteQuoteRequest,
   publishQuoteRequest,
   updateQuoteRequest,
   updateQuoteRequestSchema,
+  updateRecommendationText,
+  updateRecommendationTextSchema,
 } from "@/lib/quote-requests";
 import { requireAppSession } from "@/lib/session";
 
@@ -134,6 +138,64 @@ export async function deleteDraftAction(
     return {
       ok: false,
       formError: "Could not delete this draft. Please try again.",
+    };
+  }
+}
+
+export async function saveRecommendationTextAction(
+  rawInput: unknown,
+): Promise<ActionResult> {
+  const session = await requireAppSession();
+  const parsed = updateRecommendationTextSchema.safeParse(rawInput);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      formError: parsed.error.issues.map((i) => i.message).join(" "),
+    };
+  }
+
+  try {
+    const result = await updateRecommendationText(
+      session.workspaceId,
+      parsed.data,
+    );
+    revalidatePath(`/app/requests/${parsed.data.id}`);
+    return { ok: true, updatedAt: result.updatedAt };
+  } catch (err) {
+    if (err instanceof QuoteRequestError) {
+      return { ok: false, formError: err.message };
+    }
+    return {
+      ok: false,
+      formError: "Could not save recommendation. Please try again.",
+    };
+  }
+}
+
+export async function chooseVendorAction(
+  rawInput: unknown,
+): Promise<ActionResult> {
+  const session = await requireAppSession();
+  const parsed = chooseVendorSchema.safeParse(rawInput);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      formError: "Invalid selection.",
+    };
+  }
+
+  try {
+    const result = await chooseVendor(session.workspaceId, parsed.data);
+    revalidatePath("/app");
+    revalidatePath(`/app/requests/${parsed.data.requestId}`);
+    return { ok: true, updatedAt: result.updatedAt };
+  } catch (err) {
+    if (err instanceof QuoteRequestError) {
+      return { ok: false, formError: err.message };
+    }
+    return {
+      ok: false,
+      formError: "Could not record your choice. Please try again.",
     };
   }
 }

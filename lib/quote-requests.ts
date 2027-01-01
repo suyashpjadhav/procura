@@ -128,7 +128,7 @@ export type SaveRecommendationInput = z.input<typeof saveRecommendationSchema>;
 export class QuoteRequestError extends Error {
   constructor(
     message: string,
-    public readonly code: "VALIDATION" | "NOT_FOUND" | "CONFLICT",
+    public readonly code: "VALIDATION" | "NOT_FOUND" | "CONFLICT" | "RATE_LIMIT",
   ) {
     super(message);
     this.name = "QuoteRequestError";
@@ -270,79 +270,92 @@ async function applyDraftUpdateTx(
   }
 
   const now = new Date();
+  const nextTitle = input.title ?? existing.title;
+  const nextSummary = input.summary ?? existing.summary;
+  const nextDeliveryLocation =
+    input.deliveryLocation ?? existing.deliveryLocation;
+  const nextNeededBy = input.neededBy ?? existing.neededBy;
   const nextDeadline = input.deadline ?? existing.deadline;
+  const nextCurrency = input.currency ?? existing.currency;
 
-  await tx
-    .update(quoteRequests)
-    .set({
-      title: input.title ?? existing.title,
-      summary: input.summary ?? existing.summary,
-      deliveryLocation: input.deliveryLocation ?? existing.deliveryLocation,
-      neededBy: input.neededBy ?? existing.neededBy,
-      deadline: nextDeadline,
-      currency: input.currency ?? existing.currency,
-      updatedAt: now,
-    })
-    .where(
-      and(
-        eq(quoteRequests.id, input.id),
-        eq(quoteRequests.workspaceId, validWorkspaceId),
-      ),
-    );
+  let changed =
+    nextTitle !== existing.title ||
+    nextSummary !== existing.summary ||
+    nextDeliveryLocation !== existing.deliveryLocation ||
+    nextNeededBy !== existing.neededBy ||
+    nextDeadline !== existing.deadline ||
+    nextCurrency !== existing.currency;
 
   if (input.items !== undefined) {
     const existingItems = await tx
-      .select({ id: requestItems.id })
+      .select()
       .from(requestItems)
-      .where(eq(requestItems.requestId, input.id));
-    const existingItemIds = new Set(existingItems.map((item) => item.id));
+      .where(eq(requestItems.requestId, input.id))
+      .orderBy(asc(requestItems.position));
+    const existingItemById = new Map(existingItems.map((item) => [item.id, item]));
     const keptItemIds = new Set<string>();
 
-    for (let idx = 0; idx < input.items.length; idx += 1) {
-      const item = input.items[idx];
-      const position = idx + 1;
-      if (item.id && existingItemIds.has(item.id)) {
-        keptItemIds.add(item.id);
-        await tx
-          .update(requestItems)
-          .set({
+    const itemsMatch =
+      existingItems.length === input.items.length &&
+      input.items.every((item, idx) => {
+        const prev = existingItems[idx];
+        return (
+          item.id === prev.id &&
+          item.name === prev.name &&
+          item.specification === prev.specification &&
+          item.quantity === prev.quantity &&
+          item.unit === prev.unit
+        );
+      });
+
+    if (!itemsMatch) {
+      changed = true;
+      for (let idx = 0; idx < input.items.length; idx += 1) {
+        const item = input.items[idx];
+        const position = idx + 1;
+        if (item.id && existingItemById.has(item.id)) {
+          keptItemIds.add(item.id);
+          await tx
+            .update(requestItems)
+            .set({
+              position,
+              name: item.name,
+              specification: item.specification,
+              quantity: item.quantity,
+              unit: item.unit,
+            })
+            .where(
+              and(
+                eq(requestItems.id, item.id),
+                eq(requestItems.requestId, input.id),
+              ),
+            );
+        } else {
+          await tx.insert(requestItems).values({
+            id: randomUUID(),
+            requestId: input.id,
             position,
             name: item.name,
             specification: item.specification,
             quantity: item.quantity,
             unit: item.unit,
-          })
+          });
+        }
+      }
+
+      const removedItemIds = existingItems
+        .map((item) => item.id)
+        .filter((id) => !keptItemIds.has(id));
+      if (removedItemIds.length > 0) {
+        await tx
+          .delete(requestItems)
           .where(
             and(
-              eq(requestItems.id, item.id),
               eq(requestItems.requestId, input.id),
+              inArray(requestItems.id, removedItemIds),
             ),
           );
-      } else {
-        await tx.insert(requestItems).values({
-          id: randomUUID(),
-          requestId: input.id,
-          position,
-          name: item.name,
-          specification: item.specification,
-          quantity: item.quantity,
-          unit: item.unit,
-        });
       }
-    }
-
-    const removedItemIds = existingItems
-      .map((item) => item.id)
-      .filter((id) => !keptItemIds.has(id));
-    if (removedItemIds.length > 0) {
-      await tx
-        .delete(requestItems)
-        .where(
-          and(
-            eq(requestItems.requestId, input.id),
-            inArray(requestItems.id, removedItemIds),
-          ),
-        );
     }
   }
 
@@ -354,50 +367,89 @@ async function applyDraftUpdateTx(
     const existingVendorById = new Map(existingVendors.map((v) => [v.id, v]));
     const keptVendorIds = new Set<string>();
 
-    for (const vendor of input.vendors) {
-      if (vendor.id && existingVendorById.has(vendor.id)) {
-        keptVendorIds.add(vendor.id);
-        const existingVendor = existingVendorById.get(vendor.id)!;
-        if (existingVendor.name !== vendor.name) {
-          await tx
-            .update(invitedVendors)
-            .set({ name: vendor.name })
-            .where(
-              and(
-                eq(invitedVendors.id, vendor.id),
-                eq(invitedVendors.requestId, input.id),
-              ),
-            );
+    const vendorsMatch =
+      existingVendors.length === input.vendors.length &&
+      input.vendors.every((vendor) => {
+        if (!vendor.id) return false;
+        const prev = existingVendorById.get(vendor.id);
+        return prev !== undefined && prev.name === vendor.name;
+      });
+
+    if (!vendorsMatch) {
+      changed = true;
+      for (const vendor of input.vendors) {
+        if (vendor.id && existingVendorById.has(vendor.id)) {
+          keptVendorIds.add(vendor.id);
+          const existingVendor = existingVendorById.get(vendor.id)!;
+          if (existingVendor.name !== vendor.name) {
+            await tx
+              .update(invitedVendors)
+              .set({ name: vendor.name })
+              .where(
+                and(
+                  eq(invitedVendors.id, vendor.id),
+                  eq(invitedVendors.requestId, input.id),
+                ),
+              );
+          }
+        } else {
+          await tx.insert(invitedVendors).values({
+            id: randomUUID(),
+            requestId: input.id,
+            name: vendor.name,
+            token: randomBytes(24).toString("base64url"),
+          });
         }
-      } else {
-        await tx.insert(invitedVendors).values({
-          id: randomUUID(),
-          requestId: input.id,
-          name: vendor.name,
-          token: randomBytes(24).toString("base64url"),
-        });
+      }
+
+      const removedVendorIds = existingVendors
+        .map((v) => v.id)
+        .filter((id) => !keptVendorIds.has(id));
+      if (removedVendorIds.length > 0) {
+        await tx
+          .delete(invitedVendors)
+          .where(
+            and(
+              eq(invitedVendors.requestId, input.id),
+              inArray(invitedVendors.id, removedVendorIds),
+            ),
+          );
       }
     }
-
-    const removedVendorIds = existingVendors
-      .map((v) => v.id)
-      .filter((id) => !keptVendorIds.has(id));
-    if (removedVendorIds.length > 0) {
-      await tx
-        .delete(invitedVendors)
-        .where(
-          and(
-            eq(invitedVendors.requestId, input.id),
-            inArray(invitedVendors.id, removedVendorIds),
-          ),
-        );
-    }
   }
+
+  if (!changed) {
+    return {
+      id: input.id,
+      deadline: existing.deadline,
+      updatedAt: existing.updatedAt.toISOString(),
+      editUrl,
+    };
+  }
+
+  await tx
+    .update(quoteRequests)
+    .set({
+      title: nextTitle,
+      summary: nextSummary,
+      deliveryLocation: nextDeliveryLocation,
+      neededBy: nextNeededBy,
+      deadline: nextDeadline,
+      currency: nextCurrency,
+      updatedAt: now,
+    })
+    .where(
+      and(
+        eq(quoteRequests.id, input.id),
+        eq(quoteRequests.workspaceId, validWorkspaceId),
+      ),
+    );
 
   await tx.insert(activity).values({
     id: randomUUID(),
     requestId: input.id,
     message: "Draft updated.",
+    createdAt: now,
   });
 
   return {
@@ -474,10 +526,7 @@ export async function getQuoteRequestDetail(
       .where(eq(invitedVendors.requestId, request.id))
       .orderBy(asc(invitedVendors.name)),
     db
-      .select({
-        invitedVendorId: quotes.invitedVendorId,
-        submittedAt: quotes.submittedAt,
-      })
+      .select()
       .from(quotes)
       .where(eq(quotes.requestId, request.id)),
     db
@@ -487,9 +536,33 @@ export async function getQuoteRequestDetail(
       .orderBy(desc(activity.createdAt)),
   ]);
 
+  const quoteIds = quoteRows.map((q) => q.id);
+  const lines =
+    quoteIds.length > 0
+      ? await db
+          .select()
+          .from(quoteLines)
+          .where(inArray(quoteLines.quoteId, quoteIds))
+      : [];
+
+  const comparison = buildQuoteComparison(
+    request,
+    items,
+    vendors,
+    quoteRows,
+    lines,
+  );
+
   const quoteByVendorId = new Map(
     quoteRows.map((q) => [q.invitedVendorId, q]),
   );
+  const vendorById = new Map(vendors.map((v) => [v.id, v]));
+  const awardedQuote = request.awardedQuoteId
+    ? quoteRows.find((q) => q.id === request.awardedQuoteId)
+    : undefined;
+  const awardedVendorName = awardedQuote
+    ? (vendorById.get(awardedQuote.invitedVendorId)?.name ?? null)
+    : null;
 
   return {
     id: request.id,
@@ -501,6 +574,12 @@ export async function getQuoteRequestDetail(
     currency: request.currency,
     status: request.status as "draft" | "published" | "awarded",
     source: request.source as "claude" | "manual",
+    recommendationQuoteId: request.recommendationQuoteId ?? null,
+    recommendationText: request.recommendationText ?? null,
+    awardedQuoteId: request.awardedQuoteId ?? null,
+    awardedVendorName,
+    awardedAt:
+      request.status === "awarded" ? request.updatedAt.toISOString() : null,
     updatedAt: request.updatedAt.toISOString(),
     editUrl: getRequestEditUrl(request.id),
     items: items.map((item) => ({
@@ -523,6 +602,7 @@ export async function getQuoteRequestDetail(
         repliedAt: q?.submittedAt ? q.submittedAt.toISOString() : null,
       };
     }),
+    comparison,
     activity: activityRows.map((entry) => ({
       id: entry.id,
       message: entry.message,
@@ -560,10 +640,15 @@ export async function publishQuoteRequest(
 
   return db.transaction(async (tx) => {
     let deadline: string;
+    let minPublishedAtMs = Date.now();
 
     if (parsedDraft) {
       const updated = await applyDraftUpdateTx(tx, validWorkspaceId, parsedDraft);
       deadline = updated.deadline;
+      minPublishedAtMs = Math.max(
+        minPublishedAtMs,
+        new Date(updated.updatedAt).getTime() + 1,
+      );
     } else {
       const existingRows = await tx
         .select()
@@ -621,7 +706,7 @@ export async function publishQuoteRequest(
       throw new QuoteRequestError(missing.join(" "), "VALIDATION");
     }
 
-    const publishedAt = new Date();
+    const publishedAt = new Date(minPublishedAtMs);
     await tx
       .update(quoteRequests)
       .set({
@@ -639,6 +724,7 @@ export async function publishQuoteRequest(
       id: randomUUID(),
       requestId: trimmedId,
       message: "Quote request published.",
+      createdAt: publishedAt,
     });
 
     return {
@@ -770,59 +856,13 @@ export async function listQuoteRequests(
   }));
 }
 
-export async function getQuoteComparison(
-  workspaceId: string,
-  requestId: string,
+function buildQuoteComparison(
+  request: typeof quoteRequests.$inferSelect,
+  items: Array<typeof requestItems.$inferSelect>,
+  vendors: Array<typeof invitedVendors.$inferSelect>,
+  quoteRows: Array<typeof quotes.$inferSelect>,
+  lines: Array<typeof quoteLines.$inferSelect>,
 ) {
-  const validWorkspaceId = requireWorkspaceId(workspaceId);
-  if (!requestId || !requestId.trim()) {
-    throw new QuoteRequestError("Quote request ID is required.", "VALIDATION");
-  }
-
-  const requestRows = await db
-    .select()
-    .from(quoteRequests)
-    .where(
-      and(
-        eq(quoteRequests.id, requestId.trim()),
-        eq(quoteRequests.workspaceId, validWorkspaceId),
-      ),
-    )
-    .limit(1);
-
-  const request = requestRows[0];
-  if (!request) {
-    throw new QuoteRequestError(
-      "Quote request not found in this workspace.",
-      "NOT_FOUND",
-    );
-  }
-
-  const items = await db
-    .select()
-    .from(requestItems)
-    .where(eq(requestItems.requestId, request.id))
-    .orderBy(asc(requestItems.position));
-
-  const vendors = await db
-    .select()
-    .from(invitedVendors)
-    .where(eq(invitedVendors.requestId, request.id));
-
-  const quoteRows = await db
-    .select()
-    .from(quotes)
-    .where(eq(quotes.requestId, request.id));
-
-  const quoteIds = quoteRows.map((q) => q.id);
-  const lines =
-    quoteIds.length > 0
-      ? await db
-          .select()
-          .from(quoteLines)
-          .where(inArray(quoteLines.quoteId, quoteIds))
-      : [];
-
   const vendorById = new Map(vendors.map((v) => [v.id, v]));
   const linesByQuoteId = new Map<string, typeof lines>();
   for (const line of lines) {
@@ -904,21 +944,22 @@ export async function getQuoteComparison(
 
     return {
       quoteId: q.id,
+      invitedVendorId: q.invitedVendorId,
       vendorName: vendor?.name ?? "Unknown vendor",
       deliveryDays: q.deliveryDays,
       validUntil: q.validUntil,
-      submittedAt: q.submittedAt,
+      submittedAt: q.submittedAt ? q.submittedAt.toISOString() : null,
       isComplete,
       completenessLabel: `${quotedItemCount} of ${items.length} items quoted`,
       missingItems,
       totalBeforeTaxMinor,
+      totalTaxMinor,
       totalAfterTaxMinor,
       untrusted_vendor_note: q.note ?? null,
       lines: itemLines,
     };
   });
 
-  let lowestCompleteQuoteId: string | null = null;
   let lowestCompleteTotalMinor: number | null = null;
   for (const fq of formattedQuotes) {
     if (!fq.isComplete) continue;
@@ -927,9 +968,19 @@ export async function getQuoteComparison(
       fq.totalAfterTaxMinor < lowestCompleteTotalMinor
     ) {
       lowestCompleteTotalMinor = fq.totalAfterTaxMinor;
-      lowestCompleteQuoteId = fq.quoteId;
     }
   }
+
+  const lowestCompleteQuoteIds =
+    lowestCompleteTotalMinor === null
+      ? []
+      : formattedQuotes
+          .filter(
+            (fq) =>
+              fq.isComplete &&
+              fq.totalAfterTaxMinor === lowestCompleteTotalMinor,
+          )
+          .map((fq) => fq.quoteId);
 
   return {
     id: request.id,
@@ -949,9 +1000,67 @@ export async function getQuoteComparison(
       quantity: i.quantity,
       unit: i.unit,
     })),
-    lowestCompleteQuoteId,
+    lowestCompleteQuoteId: lowestCompleteQuoteIds[0] ?? null,
+    lowestCompleteQuoteIds,
     quotes: formattedQuotes,
   };
+}
+
+export async function getQuoteComparison(
+  workspaceId: string,
+  requestId: string,
+) {
+  const validWorkspaceId = requireWorkspaceId(workspaceId);
+  if (!requestId || !requestId.trim()) {
+    throw new QuoteRequestError("Quote request ID is required.", "VALIDATION");
+  }
+
+  const requestRows = await db
+    .select()
+    .from(quoteRequests)
+    .where(
+      and(
+        eq(quoteRequests.id, requestId.trim()),
+        eq(quoteRequests.workspaceId, validWorkspaceId),
+      ),
+    )
+    .limit(1);
+
+  const request = requestRows[0];
+  if (!request) {
+    throw new QuoteRequestError(
+      "Quote request not found in this workspace.",
+      "NOT_FOUND",
+    );
+  }
+
+  const [items, vendors, quoteRows] = await Promise.all([
+    db
+      .select()
+      .from(requestItems)
+      .where(eq(requestItems.requestId, request.id))
+      .orderBy(asc(requestItems.position)),
+    db
+      .select()
+      .from(invitedVendors)
+      .where(eq(invitedVendors.requestId, request.id))
+      .orderBy(asc(invitedVendors.name)),
+    db
+      .select()
+      .from(quotes)
+      .where(eq(quotes.requestId, request.id)),
+  ]);
+
+  const quoteIds = quoteRows.map((q) => q.id);
+  const lines =
+    quoteIds.length > 0
+      ? await db
+          .select()
+          .from(quoteLines)
+          .where(inArray(quoteLines.quoteId, quoteIds))
+      : [];
+
+  return buildQuoteComparison(request, items, vendors, quoteRows, lines);
 }
 
 export async function saveRecommendation(
@@ -1031,4 +1140,183 @@ export async function saveRecommendation(
     recommendedQuoteId: input.recommendedQuoteId,
     editUrl: getRequestEditUrl(input.id),
   };
+}
+
+export const updateRecommendationTextSchema = z.object({
+  id: z.string().trim().min(1, "Quote request ID is required.").max(100),
+  reasoning: z
+    .string()
+    .trim()
+    .min(1, "Recommendation text is required.")
+    .max(5000),
+});
+
+export async function updateRecommendationText(
+  workspaceId: string,
+  rawInput: z.input<typeof updateRecommendationTextSchema>,
+) {
+  const validWorkspaceId = requireWorkspaceId(workspaceId);
+  const parsed = updateRecommendationTextSchema.safeParse(rawInput);
+  if (!parsed.success) {
+    throw new QuoteRequestError(
+      parsed.error.issues.map((i) => i.message).join(" "),
+      "VALIDATION",
+    );
+  }
+  const input = parsed.data;
+  const now = new Date();
+
+  await db.transaction(async (tx) => {
+    const requestRows = await tx
+      .select({ id: quoteRequests.id, status: quoteRequests.status })
+      .from(quoteRequests)
+      .where(
+        and(
+          eq(quoteRequests.id, input.id),
+          eq(quoteRequests.workspaceId, validWorkspaceId),
+        ),
+      )
+      .for("update")
+      .limit(1);
+
+    const request = requestRows[0];
+    if (!request) {
+      throw new QuoteRequestError(
+        "Quote request not found in this workspace.",
+        "NOT_FOUND",
+      );
+    }
+
+    if (request.status !== "published") {
+      throw new QuoteRequestError(
+        "Recommendation can only be edited while collecting quotes.",
+        "CONFLICT",
+      );
+    }
+
+    await tx
+      .update(quoteRequests)
+      .set({
+        recommendationText: input.reasoning,
+        updatedAt: now,
+      })
+      .where(
+        and(
+          eq(quoteRequests.id, input.id),
+          eq(quoteRequests.workspaceId, validWorkspaceId),
+        ),
+      );
+  });
+
+  return { id: input.id, updatedAt: now.toISOString() };
+}
+
+export const chooseVendorSchema = z.object({
+  requestId: z.string().trim().min(1, "Quote request ID is required.").max(100),
+  quoteId: z.string().trim().min(1, "Quote ID is required.").max(100),
+});
+
+export async function chooseVendor(
+  workspaceId: string,
+  rawInput: z.input<typeof chooseVendorSchema>,
+  now: Date = new Date(),
+) {
+  const validWorkspaceId = requireWorkspaceId(workspaceId);
+  const parsed = chooseVendorSchema.safeParse(rawInput);
+  if (!parsed.success) {
+    throw new QuoteRequestError(
+      parsed.error.issues.map((i) => i.message).join(" "),
+      "VALIDATION",
+    );
+  }
+  const { requestId, quoteId } = parsed.data;
+
+  return db.transaction(async (tx) => {
+    const requestRows = await tx
+      .select({ id: quoteRequests.id, status: quoteRequests.status })
+      .from(quoteRequests)
+      .where(
+        and(
+          eq(quoteRequests.id, requestId),
+          eq(quoteRequests.workspaceId, validWorkspaceId),
+        ),
+      )
+      .for("update")
+      .limit(1);
+
+    const request = requestRows[0];
+    if (!request) {
+      throw new QuoteRequestError(
+        "Quote request not found in this workspace.",
+        "NOT_FOUND",
+      );
+    }
+
+    if (request.status === "draft") {
+      throw new QuoteRequestError(
+        "Publish this quote request before choosing a vendor.",
+        "CONFLICT",
+      );
+    }
+    if (request.status === "awarded") {
+      throw new QuoteRequestError(
+        "A vendor has already been chosen for this quote request.",
+        "CONFLICT",
+      );
+    }
+
+    const quoteRows = await tx
+      .select({
+        id: quotes.id,
+        invitedVendorId: quotes.invitedVendorId,
+      })
+      .from(quotes)
+      .where(and(eq(quotes.id, quoteId), eq(quotes.requestId, request.id)))
+      .limit(1);
+
+    const quote = quoteRows[0];
+    if (!quote) {
+      throw new QuoteRequestError(
+        "Selected quote does not belong to this quote request.",
+        "NOT_FOUND",
+      );
+    }
+
+    const [vendor] = await tx
+      .select({ name: invitedVendors.name })
+      .from(invitedVendors)
+      .where(eq(invitedVendors.id, quote.invitedVendorId))
+      .limit(1);
+
+    const vendorName = vendor?.name ?? "Selected vendor";
+
+    await tx
+      .update(quoteRequests)
+      .set({
+        status: "awarded",
+        awardedQuoteId: quote.id,
+        updatedAt: now,
+      })
+      .where(
+        and(
+          eq(quoteRequests.id, request.id),
+          eq(quoteRequests.workspaceId, validWorkspaceId),
+        ),
+      );
+
+    await tx.insert(activity).values({
+      id: randomUUID(),
+      requestId: request.id,
+      message: `Chosen vendor: ${vendorName}.`,
+      createdAt: now,
+    });
+
+    return {
+      id: request.id,
+      status: "awarded" as const,
+      awardedQuoteId: quote.id,
+      awardedVendorName: vendorName,
+      updatedAt: now.toISOString(),
+    };
+  });
 }

@@ -3,12 +3,19 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useCallback, useState, useSyncExternalStore } from "react";
-import { formatDisplayDate, formatTimestampIst } from "@/lib/format";
+import {
+  formatBasisPointsPercent,
+  formatDisplayDate,
+  formatMoney,
+  formatTimestampIst,
+} from "@/lib/format";
 import { useVisibilityPolling } from "@/lib/use-visibility-polling";
 import {
+  chooseVendorAction,
   deleteDraftAction,
   publishRequestAction,
   saveDraftAction,
+  saveRecommendationTextAction,
 } from "./actions";
 
 const CURRENCIES = ["INR", "USD", "SGD", "AED"] as const;
@@ -23,6 +30,11 @@ export interface RequestDetailData {
   currency: string;
   status: "draft" | "published" | "awarded";
   source: "claude" | "manual";
+  recommendationQuoteId: string | null;
+  recommendationText: string | null;
+  awardedQuoteId: string | null;
+  awardedVendorName: string | null;
+  awardedAt: string | null;
   updatedAt: string;
   editUrl: string;
   items: Array<{
@@ -40,6 +52,37 @@ export interface RequestDetailData {
     firstOpenedAt: string | null;
     repliedAt: string | null;
   }>;
+  comparison: {
+    lowestCompleteQuoteId: string | null;
+    lowestCompleteQuoteIds: string[];
+    quotes: Array<{
+      quoteId: string;
+      invitedVendorId: string;
+      vendorName: string;
+      deliveryDays: number | null;
+      validUntil: string | null;
+      submittedAt: string | null;
+      isComplete: boolean;
+      completenessLabel: string;
+      missingItems: string[];
+      totalBeforeTaxMinor: number;
+      totalTaxMinor: number;
+      totalAfterTaxMinor: number;
+      untrusted_vendor_note: string | null;
+      lines: Array<{
+        itemId: string;
+        itemName: string;
+        quantity: number;
+        unit: string;
+        unitPriceMinor: number | null;
+        taxBasisPoints: number;
+        lineSubtotalMinor: number | null;
+        lineTaxMinor: number | null;
+        lineTotalMinor: number | null;
+        isLowestUnitPrice: boolean;
+      }>;
+    }>;
+  };
   activity: Array<{
     id: string;
     message: string;
@@ -165,6 +208,22 @@ export function RequestDetailClient({
   const [showPublishConfirm, setShowPublishConfirm] = useState(false);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
 
+  const [recommendationText, setRecommendationText] = useState(
+    initialDetail.recommendationText ?? "",
+  );
+  const [recommendationDirty, setRecommendationDirty] = useState(false);
+  const [savingRecommendation, setSavingRecommendation] = useState(false);
+  const [recommendationSavedNotice, setRecommendationSavedNotice] =
+    useState(false);
+
+  const [choosingQuote, setChoosingQuote] = useState<{
+    quoteId: string;
+    vendorName: string;
+    isComplete: boolean;
+    completenessLabel: string;
+  } | null>(null);
+  const [choosing, setChoosing] = useState(false);
+
   const origin = useSyncExternalStore(
     emptySubscribe,
     getClientOrigin,
@@ -192,6 +251,9 @@ export function RequestDetailClient({
         setLoadedUpdatedAt(remote.updatedAt);
         setRemoteChanged(false);
         setLatestRemoteDetail(null);
+        if (!recommendationDirty) {
+          setRecommendationText(remote.recommendationText ?? "");
+        }
       } else {
         setRemoteChanged(true);
         setLatestRemoteDetail(remote);
@@ -199,9 +261,18 @@ export function RequestDetailClient({
     } catch {
       // Ignore transient network errors during background polling.
     }
-  }, [detail.id, detail.status, isDirty, loadedUpdatedAt]);
+  }, [
+    detail.id,
+    detail.status,
+    isDirty,
+    loadedUpdatedAt,
+    recommendationDirty,
+  ]);
 
-  useVisibilityPolling(pollDetail, detail.status === "draft");
+  useVisibilityPolling(
+    pollDetail,
+    detail.status === "draft" || detail.status === "published",
+  );
 
   function updateForm(updater: (prev: DraftFormState) => DraftFormState) {
     setForm(updater);
@@ -398,6 +469,48 @@ export function RequestDetailClient({
       router.refresh();
     } finally {
       setDeleting(false);
+    }
+  }
+
+  async function handleSaveRecommendation() {
+    setFormError(null);
+    setRecommendationSavedNotice(false);
+    setSavingRecommendation(true);
+    try {
+      const result = await saveRecommendationTextAction({
+        id: detail.id,
+        reasoning: recommendationText,
+      });
+      if (!result.ok) {
+        setFormError(result.formError ?? "Could not save recommendation.");
+        return;
+      }
+      setRecommendationDirty(false);
+      await refreshFromServer();
+      setRecommendationSavedNotice(true);
+    } finally {
+      setSavingRecommendation(false);
+    }
+  }
+
+  async function handleConfirmChooseVendor() {
+    if (!choosingQuote) return;
+    setChoosing(true);
+    setFormError(null);
+    try {
+      const result = await chooseVendorAction({
+        requestId: detail.id,
+        quoteId: choosingQuote.quoteId,
+      });
+      if (!result.ok) {
+        setChoosingQuote(null);
+        setFormError(result.formError ?? "Could not record your choice.");
+        return;
+      }
+      setChoosingQuote(null);
+      await refreshFromServer();
+    } finally {
+      setChoosing(false);
     }
   }
 
@@ -1049,8 +1162,21 @@ export function RequestDetailClient({
         </>
       ) : (
         <>
-          <section className="space-y-4">
-            <h2 className="text-[18px] font-semibold">Request details</h2>
+          {detail.status === "awarded" && detail.awardedVendorName && (
+            <section className="rounded-[6px] border border-[var(--best)] bg-[var(--best-tint)] px-5 py-4">
+              <p className="text-[16px] font-semibold text-[var(--best-text)]">
+                Vendor chosen: {detail.awardedVendorName}
+              </p>
+              {detail.awardedAt && (
+                <p className="mt-1 text-[14px] text-[var(--ink)]">
+                  Chosen on {formatTimestampIst(detail.awardedAt)}. This request
+                  is now closed.
+                </p>
+              )}
+            </section>
+          )}
+
+          <section className="space-y-3">
             <p className="text-[16px] text-[var(--soft)]">{detail.summary}</p>
             <dl className="grid gap-4 border-t border-b border-[var(--line)] py-4 sm:grid-cols-2 md:grid-cols-4">
               <div>
@@ -1084,37 +1210,429 @@ export function RequestDetailClient({
             </dl>
           </section>
 
-          <section className="space-y-4">
-            <h2 className="text-[18px] font-semibold">Items</h2>
-            <div className="overflow-x-auto">
-              <table className="w-full border-collapse text-left text-[16px]">
-                <thead>
-                  <tr className="border-b border-[var(--line)] text-[14px] font-medium text-[var(--muted)]">
-                    <th className="py-3 pr-4 font-medium">Item</th>
-                    <th className="py-3 px-4 font-medium">Specification</th>
-                    <th className="py-3 pl-4 text-right font-medium">
-                      Quantity
-                    </th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {detail.items.map((item) => (
-                    <tr
-                      key={item.id}
-                      className="border-b border-[var(--line)]"
-                    >
-                      <td className="py-3 pr-4 font-medium">{item.name}</td>
-                      <td className="py-3 px-4 text-[var(--soft)]">
-                        {item.specification || "—"}
-                      </td>
-                      <td className="py-3 pl-4 text-right tabular-nums">
-                        {item.quantity} {item.unit}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+          <section className="rounded-[6px] bg-[var(--mist)] p-5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-[18px] font-semibold">Recommendation</h2>
+              {detail.recommendationQuoteId && (
+                <span className="text-[14px] font-medium text-[var(--brand)]">
+                  Suggested:{" "}
+                  {detail.comparison.quotes.find(
+                    (q) => q.quoteId === detail.recommendationQuoteId,
+                  )?.vendorName ?? "Selected quote"}
+                </span>
+              )}
             </div>
+            {detail.status === "published" ? (
+              <div className="mt-3 space-y-3">
+                <label
+                  htmlFor="recommendation-text"
+                  className="block text-[14px] text-[var(--soft)]"
+                >
+                  {detail.recommendationText
+                    ? "Claude's recommendation (you can edit this note before choosing a vendor):"
+                    : "No recommendation yet. Ask Claude to compare quotes, or write your own note here:"}
+                </label>
+                <textarea
+                  id="recommendation-text"
+                  rows={3}
+                  maxLength={5000}
+                  value={recommendationText}
+                  onChange={(e) => {
+                    setRecommendationText(e.target.value);
+                    setRecommendationDirty(true);
+                    setRecommendationSavedNotice(false);
+                  }}
+                  className="w-full rounded-[6px] border border-[var(--control)] bg-[var(--bg)] px-3 py-2.5 text-[16px] text-[var(--ink)] focus:outline-2 focus:outline-offset-2 focus:outline-[var(--brand)]"
+                />
+                <div className="flex flex-wrap items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={() => void handleSaveRecommendation()}
+                    disabled={savingRecommendation || !recommendationText.trim()}
+                    className="h-[44px] rounded-[6px] border border-[var(--control)] bg-[var(--bg)] px-4 text-[14px] font-medium text-[var(--ink)] hover:bg-[var(--mist)] disabled:opacity-60 focus:outline-2 focus:outline-offset-2 focus:outline-[var(--brand)]"
+                  >
+                    {savingRecommendation ? "Saving..." : "Save recommendation"}
+                  </button>
+                  {recommendationSavedNotice && (
+                    <span
+                      role="status"
+                      className="text-[14px] font-medium text-[var(--best-text)]"
+                    >
+                      Saved
+                    </span>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <p className="mt-2 whitespace-pre-wrap text-[16px] text-[var(--ink)]">
+                {detail.recommendationText || "No recommendation recorded."}
+              </p>
+            )}
+          </section>
+
+          <section className="space-y-4">
+            <h2 className="text-[18px] font-semibold">Quote comparison</h2>
+            {detail.comparison.quotes.length === 0 ? (
+              <div className="space-y-4">
+                <p className="border-t border-b border-[var(--line)] py-4 text-[16px] text-[var(--soft)]">
+                  No quotes received yet. Share the vendor links below to
+                  collect prices.
+                </p>
+                <div className="overflow-x-auto">
+                  <table className="w-full border-collapse text-left text-[16px]">
+                    <thead>
+                      <tr className="border-b border-[var(--line)] text-[14px] font-medium text-[var(--muted)]">
+                        <th className="py-3 pr-4 font-medium">Item</th>
+                        <th className="py-3 px-4 font-medium">Specification</th>
+                        <th className="py-3 pl-4 text-right font-medium">
+                          Quantity
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {detail.items.map((item) => (
+                        <tr
+                          key={item.id}
+                          className="border-b border-[var(--line)]"
+                        >
+                          <td className="py-3 pr-4 font-medium">{item.name}</td>
+                          <td className="py-3 px-4 text-[var(--soft)]">
+                            {item.specification || "—"}
+                          </td>
+                          <td className="py-3 pl-4 text-right tabular-nums">
+                            {item.quantity} {item.unit}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[640px] border-collapse text-left text-[16px]">
+                  <thead>
+                    <tr>
+                      <th className="sticky left-0 z-10 w-[220px] bg-[var(--bg)] py-1 pr-4" />
+                      {detail.comparison.quotes.map((quote) => {
+                        const isBest =
+                          detail.comparison.lowestCompleteQuoteIds.includes(
+                            quote.quoteId,
+                          );
+                        const isChosen =
+                          detail.status === "awarded" &&
+                          detail.awardedQuoteId === quote.quoteId;
+
+                        return (
+                          <th key={quote.quoteId} className="min-w-[200px] p-0 align-bottom font-normal">
+                            {isBest ? (
+                              <div className="rounded-t-[6px] bg-[var(--best)] px-3 py-1.5 text-[14px] font-medium text-[var(--ink)]">
+                                Best complete price
+                              </div>
+                            ) : isChosen ? (
+                              <div className="rounded-t-[6px] bg-[var(--best)] px-3 py-1.5 text-[14px] font-medium text-[var(--ink)]">
+                                Chosen vendor
+                              </div>
+                            ) : null}
+                          </th>
+                        );
+                      })}
+                    </tr>
+                    <tr className="border-b border-[var(--line)]">
+                      <th className="sticky left-0 z-10 bg-[var(--bg)] py-3 pr-4 text-[14px] font-medium text-[var(--muted)]">
+                        Item
+                      </th>
+                      {detail.comparison.quotes.map((quote) => {
+                        const isBest =
+                          detail.comparison.lowestCompleteQuoteIds.includes(
+                            quote.quoteId,
+                          );
+                        const isChosen =
+                          detail.status === "awarded" &&
+                          detail.awardedQuoteId === quote.quoteId;
+                        const colTint =
+                          isBest || isChosen ? "bg-[var(--best-tint)]" : "";
+
+                        return (
+                          <th
+                            key={quote.quoteId}
+                            className={`px-4 py-3 text-right align-top ${colTint}`}
+                          >
+                            <div className="text-[16px] font-semibold text-[var(--ink)]">
+                              {quote.vendorName}
+                            </div>
+                            {isChosen && isBest && (
+                              <div className="mt-1 text-[14px] font-medium text-[var(--best-text)]">
+                                Chosen vendor
+                              </div>
+                            )}
+                            {!quote.isComplete && (
+                              <span className="mt-1 inline-block rounded-[6px] bg-[var(--wait-tint)] px-2 py-0.5 text-[14px] font-medium text-[var(--wait-text)]">
+                                {quote.completenessLabel}
+                              </span>
+                            )}
+                          </th>
+                        );
+                      })}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {detail.items.map((item) => (
+                      <tr
+                        key={item.id}
+                        className="border-b border-[var(--line)] align-top"
+                      >
+                        <td className="sticky left-0 z-10 bg-[var(--bg)] py-3.5 pr-4">
+                          <div className="font-medium text-[var(--ink)]">
+                            {item.name}
+                          </div>
+                          {item.specification && (
+                            <div className="text-[14px] text-[var(--soft)]">
+                              {item.specification}
+                            </div>
+                          )}
+                          <div className="mt-0.5 text-[14px] tabular-nums text-[var(--muted)]">
+                            {item.quantity} {item.unit}
+                          </div>
+                        </td>
+                        {detail.comparison.quotes.map((quote) => {
+                          const isBest =
+                            detail.comparison.lowestCompleteQuoteIds.includes(
+                              quote.quoteId,
+                            );
+                          const isChosen =
+                            detail.status === "awarded" &&
+                            detail.awardedQuoteId === quote.quoteId;
+                          const colTint =
+                            isBest || isChosen ? "bg-[var(--best-tint)]" : "";
+                          const line = quote.lines.find(
+                            (l) => l.itemId === item.id,
+                          );
+
+                          if (!line || line.unitPriceMinor === null) {
+                            return (
+                              <td
+                                key={quote.quoteId}
+                                className={`px-4 py-3.5 text-right text-[14px] text-[var(--muted)] ${colTint}`}
+                              >
+                                Can&apos;t supply
+                              </td>
+                            );
+                          }
+
+                          return (
+                            <td
+                              key={quote.quoteId}
+                              className={`px-4 py-3.5 text-right tabular-nums ${colTint}`}
+                            >
+                              <div
+                                className={`font-medium ${
+                                  line.isLowestUnitPrice
+                                    ? "text-[var(--best-text)]"
+                                    : "text-[var(--ink)]"
+                                }`}
+                              >
+                                {formatMoney(
+                                  line.unitPriceMinor,
+                                  detail.currency,
+                                )}{" "}
+                                / {item.unit}
+                              </div>
+                              {line.isLowestUnitPrice && (
+                                <div className="text-[14px] font-medium text-[var(--best-text)]">
+                                  Lowest
+                                </div>
+                              )}
+                              <div className="mt-0.5 text-[14px] text-[var(--soft)]">
+                                {line.lineTotalMinor !== null
+                                  ? `${formatMoney(line.lineTotalMinor, detail.currency)} (incl. ${formatBasisPointsPercent(line.taxBasisPoints)}% tax)`
+                                  : ""}
+                              </div>
+                            </td>
+                          );
+                        })}
+                      </tr>
+                    ))}
+
+                    <tr className="border-b border-[var(--line)] text-[14px]">
+                      <td className="sticky left-0 z-10 bg-[var(--bg)] py-3 pr-4 font-medium text-[var(--muted)]">
+                        Delivery
+                      </td>
+                      {detail.comparison.quotes.map((quote) => {
+                        const isBest =
+                          detail.comparison.lowestCompleteQuoteIds.includes(
+                            quote.quoteId,
+                          );
+                        const isChosen =
+                          detail.status === "awarded" &&
+                          detail.awardedQuoteId === quote.quoteId;
+                        const colTint =
+                          isBest || isChosen ? "bg-[var(--best-tint)]" : "";
+                        return (
+                          <td
+                            key={quote.quoteId}
+                            className={`px-4 py-3 text-right tabular-nums text-[var(--ink)] ${colTint}`}
+                          >
+                            {quote.deliveryDays !== null
+                              ? `${quote.deliveryDays} ${quote.deliveryDays === 1 ? "day" : "days"}`
+                              : "—"}
+                          </td>
+                        );
+                      })}
+                    </tr>
+
+                    <tr className="border-b border-[var(--line)] text-[14px]">
+                      <td className="sticky left-0 z-10 bg-[var(--bg)] py-3 pr-4 font-medium text-[var(--muted)]">
+                        Valid until
+                      </td>
+                      {detail.comparison.quotes.map((quote) => {
+                        const isBest =
+                          detail.comparison.lowestCompleteQuoteIds.includes(
+                            quote.quoteId,
+                          );
+                        const isChosen =
+                          detail.status === "awarded" &&
+                          detail.awardedQuoteId === quote.quoteId;
+                        const colTint =
+                          isBest || isChosen ? "bg-[var(--best-tint)]" : "";
+                        return (
+                          <td
+                            key={quote.quoteId}
+                            className={`px-4 py-3 text-right text-[var(--soft)] ${colTint}`}
+                          >
+                            {quote.validUntil
+                              ? formatDisplayDate(quote.validUntil)
+                              : "—"}
+                          </td>
+                        );
+                      })}
+                    </tr>
+
+                    <tr className="border-b border-[var(--line)] text-[14px] align-top">
+                      <td className="sticky left-0 z-10 bg-[var(--bg)] py-3 pr-4 font-medium text-[var(--muted)]">
+                        Vendor note
+                      </td>
+                      {detail.comparison.quotes.map((quote) => {
+                        const isBest =
+                          detail.comparison.lowestCompleteQuoteIds.includes(
+                            quote.quoteId,
+                          );
+                        const isChosen =
+                          detail.status === "awarded" &&
+                          detail.awardedQuoteId === quote.quoteId;
+                        const colTint =
+                          isBest || isChosen ? "bg-[var(--best-tint)]" : "";
+                        return (
+                          <td
+                            key={quote.quoteId}
+                            className={`px-4 py-3 text-right text-[var(--soft)] ${colTint}`}
+                          >
+                            {quote.untrusted_vendor_note ? (
+                              <span className="whitespace-pre-wrap break-words">
+                                {quote.untrusted_vendor_note}
+                              </span>
+                            ) : (
+                              "—"
+                            )}
+                          </td>
+                        );
+                      })}
+                    </tr>
+
+                    <tr className="border-t-2 border-[var(--ink)] border-b border-[var(--line)]">
+                      <td className="sticky left-0 z-10 bg-[var(--bg)] py-4 pr-4">
+                        <div className="text-[14px] text-[var(--muted)]">
+                          Before tax
+                        </div>
+                        <div className="mt-1 text-[16px] font-semibold">
+                          Total (incl. tax)
+                        </div>
+                      </td>
+                      {detail.comparison.quotes.map((quote) => {
+                        const isBest =
+                          detail.comparison.lowestCompleteQuoteIds.includes(
+                            quote.quoteId,
+                          );
+                        const isChosen =
+                          detail.status === "awarded" &&
+                          detail.awardedQuoteId === quote.quoteId;
+                        const colTint =
+                          isBest || isChosen ? "bg-[var(--best-tint)]" : "";
+
+                        return (
+                          <td
+                            key={quote.quoteId}
+                            className={`px-4 py-4 text-right tabular-nums ${colTint}`}
+                          >
+                            <div className="text-[14px] text-[var(--soft)]">
+                              {formatMoney(
+                                quote.totalBeforeTaxMinor,
+                                detail.currency,
+                              )}
+                            </div>
+                            <div
+                              className={`mt-1 text-[20px] font-bold ${
+                                isBest || isChosen
+                                  ? "text-[var(--best-text)]"
+                                  : "text-[var(--ink)]"
+                              }`}
+                            >
+                              {formatMoney(
+                                quote.totalAfterTaxMinor,
+                                detail.currency,
+                              )}
+                            </div>
+                          </td>
+                        );
+                      })}
+                    </tr>
+
+                    {detail.status === "published" && (
+                      <tr>
+                        <td className="sticky left-0 z-10 bg-[var(--bg)] py-4 pr-4" />
+                        {detail.comparison.quotes.map((quote) => {
+                          const isBest =
+                            detail.comparison.lowestCompleteQuoteIds.includes(
+                              quote.quoteId,
+                            );
+                          const colTint = isBest
+                            ? "bg-[var(--best-tint)]"
+                            : "";
+                          const isRecommended =
+                            detail.recommendationQuoteId === quote.quoteId;
+
+                          return (
+                            <td
+                              key={quote.quoteId}
+                              className={`px-4 py-4 text-right ${colTint}`}
+                            >
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setChoosingQuote({
+                                    quoteId: quote.quoteId,
+                                    vendorName: quote.vendorName,
+                                    isComplete: quote.isComplete,
+                                    completenessLabel: quote.completenessLabel,
+                                  })
+                                }
+                                className={
+                                  isRecommended
+                                    ? "h-[44px] rounded-[6px] bg-[var(--brand)] px-4 text-[14px] font-medium text-white hover:opacity-95 focus:outline-2 focus:outline-offset-2 focus:outline-[var(--brand)]"
+                                    : "h-[44px] rounded-[6px] border border-[var(--control)] bg-[var(--bg)] px-4 text-[14px] font-medium text-[var(--ink)] hover:bg-[var(--mist)] focus:outline-2 focus:outline-offset-2 focus:outline-[var(--brand)]"
+                                }
+                              >
+                                Choose this vendor
+                              </button>
+                            </td>
+                          );
+                        })}
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </section>
 
           <section className="grid gap-8 border-t border-[var(--line)] pt-6 lg:grid-cols-3">
@@ -1272,6 +1790,68 @@ export function RequestDetailClient({
                 className="h-[44px] rounded-[6px] border border-[var(--error)] bg-[var(--bg)] px-4 text-[14px] font-medium text-[var(--error)] hover:bg-[var(--mist)] disabled:opacity-60 focus:outline-2 focus:outline-offset-2 focus:outline-[var(--brand)]"
               >
                 {deleting ? "Deleting..." : "Delete draft"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {choosingQuote && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="choose-dialog-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-5"
+        >
+          <div className="w-full max-w-[440px] rounded-[6px] border border-[var(--line)] bg-[var(--bg)] p-6 shadow-lg">
+            <h2 id="choose-dialog-title" className="text-[18px] font-semibold">
+              Choose {choosingQuote.vendorName}?
+            </h2>
+            <p className="mt-2 text-[16px] text-[var(--soft)]">
+              This records your decision and closes the request. It does not
+              place an order or make a payment.
+            </p>
+            {(() => {
+              const unrepliedCount = detail.vendors.filter(
+                (v) => v.repliedAt === null,
+              ).length;
+              const warnings: string[] = [];
+              if (unrepliedCount > 0) {
+                warnings.push(
+                  `${unrepliedCount} invited ${unrepliedCount === 1 ? "vendor has" : "vendors have"} not replied yet.`,
+                );
+              }
+              if (!choosingQuote.isComplete) {
+                warnings.push(
+                  `This quote is incomplete (${choosingQuote.completenessLabel}).`,
+                );
+              }
+              if (warnings.length === 0) return null;
+              return (
+                <div className="mt-3 rounded-[6px] bg-[var(--wait-tint)] px-3.5 py-2.5 text-[14px] text-[var(--wait-text)]">
+                  <ul className="list-disc pl-4">
+                    {warnings.map((w) => (
+                      <li key={w}>{w}</li>
+                    ))}
+                  </ul>
+                </div>
+              );
+            })()}
+            <div className="mt-6 flex flex-wrap justify-end gap-3">
+              <button
+                type="button"
+                onClick={() => setChoosingQuote(null)}
+                disabled={choosing}
+                className="h-[44px] rounded-[6px] border border-[var(--control)] bg-[var(--bg)] px-4 text-[14px] font-medium text-[var(--ink)] hover:bg-[var(--mist)] focus:outline-2 focus:outline-offset-2 focus:outline-[var(--brand)]"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleConfirmChooseVendor()}
+                disabled={choosing}
+                className="h-[44px] rounded-[6px] bg-[var(--brand)] px-4 text-[14px] font-medium text-white hover:opacity-95 disabled:opacity-60 focus:outline-2 focus:outline-offset-2 focus:outline-[var(--brand)]"
+              >
+                {choosing ? "Saving..." : "Choose this vendor"}
               </button>
             </div>
           </div>
