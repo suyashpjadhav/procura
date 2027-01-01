@@ -32,8 +32,14 @@ export function RequestsListClient({
 }: {
   initialRequests: QuoteRequestListItem[];
 }) {
+  const [prevInitialRequests, setPrevInitialRequests] = useState(initialRequests);
   const [requests, setRequests] =
     useState<QuoteRequestListItem[]>(initialRequests);
+
+  if (initialRequests !== prevInitialRequests) {
+    setPrevInitialRequests(initialRequests);
+    setRequests(initialRequests);
+  }
 
   const refreshRequests = useCallback(async () => {
     try {
